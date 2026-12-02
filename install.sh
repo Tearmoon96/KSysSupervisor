@@ -67,6 +67,10 @@ if [ "$INSTALL_MODE" = "fan-control" ]; then
     :
 elif [ "$INSTALL_MODE" = "system" ]; then
     [ "$(id -u)" -eq 0 ] || die "A system-wide install needs root: sudo ./install.sh --system"
+    # What is installed for everyone has to be readable by everyone. sudo
+    # keeps the caller's umask, and under a private one (077) the copy was
+    # installed "successfully" and nobody but root could start it.
+    umask 022
     INSTALL_DIR="/opt/ksyssupervisor"
     BIN_DIR="/usr/local/bin"
     DESKTOP_DIR="/usr/share/applications"
@@ -311,7 +315,8 @@ cp "$SOURCE_DIR/packaging/org.ksyssupervisor.fancontrol.policy" \
 # its right-click entry.
 for extra in helpers/ksyssupervisor-diskhelper \
              packaging/org.ksyssupervisor.diskmanager.policy \
-             packaging/ksyssupervisor_diskutility.desktop; do
+             packaging/ksyssupervisor_diskutility.desktop \
+             packaging/ksyssupervisor-markdown.desktop; do
     [ -f "$SOURCE_DIR/$extra" ] || continue
     cp "$SOURCE_DIR/$extra" "$STAGE/$(dirname "$extra")/" \
         || stage_failed "Could not copy $extra"
@@ -327,21 +332,17 @@ done
 find "$STAGE" -name __pycache__ -type d -prune -exec rm -rf -- {} + 2>/dev/null
 find "$STAGE" -name '*.pyc' -type f -delete 2>/dev/null
 
-# Everything except the venv and the staging directory goes, including the
-# package directory itself: a module deleted from the source must not stay
-# installed and importable forever.
-find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name venv ! -name .new \
-    -exec rm -rf -- {} + 2>/dev/null
-for item in "$STAGE"/* "$STAGE"/.[!.]*; do
-    [ -e "$item" ] || continue
-    mv -- "$item" "$INSTALL_DIR/" || die "Could not move $(basename "$item") into place."
-done
-rmdir -- "$STAGE" 2>/dev/null
-true
-
 # ---- virtual environment ----------------------------------------------------
 
+# Made and filled before the new files are swapped in (below): it lives in
+# the installation directory and outlives every update.
 VENV_DIR="$INSTALL_DIR/venv"
+
+# As root, pip takes ready-made packages only and reads no configuration but
+# its own: building a package from source runs that package's code, and an
+# index named in somebody's environment is not one to install from as root.
+PIP_OPTS=()
+[ "$(id -u)" -eq 0 ] && PIP_OPTS=(--only-binary :all: --isolated)
 [ "$REBUILD_VENV" -eq 1 ] && { info "Rebuilding the virtual environment..."; rm -rf "$VENV_DIR"; }
 
 # A venv belongs to the Python that made it. After the distribution moves to a
@@ -370,34 +371,123 @@ if [ ! -x "$VENV_DIR/bin/python3" ]; then
 fi
 
 info "Checking dependencies (PyQt6, psutil)..."
+# The markdown-engine edition pins PyQt6 and Qt WebEngine as a set. When the
+# distribution's own PyQt6 already brings a working engine, the pins would only
+# download a second Qt (some 500 MB) that is never loaded - the distribution's
+# PyQt6 is found first - so they are left out. A venv with its own PyQt6 keeps
+# them, so a raised pin still reaches it.
+REQUIREMENTS="$STAGE/requirements.txt"
+if grep -qi '^PyQt6-WebEngine' "$REQUIREMENTS" \
+        && "$VENV_DIR/bin/python3" -c "import PyQt6.QtWebEngineWidgets" 2>/dev/null \
+        && ! "$VENV_DIR/bin/python3" -c "import sys, PyQt6; sys.exit(not PyQt6.__file__.startswith(sys.prefix))" 2>/dev/null; then
+    REQUIREMENTS="$STAGE/.requirements-system-engine.txt"
+    grep -viE '^PyQt6' "$STAGE/requirements.txt" > "$REQUIREMENTS"
+    info "Using the distribution's Qt WebEngine for the Markdown viewer."
+fi
+
 # Run on every install, not only when an import fails: a new release may raise
 # a minimum version, and an update must bring an existing venv up to it. With
 # everything already satisfied pip changes nothing and needs no network.
-if ! "$VENV_DIR/bin/pip" install -r "$INSTALL_DIR/requirements.txt" --quiet 2>/dev/null; then
+if ! "$VENV_DIR/bin/python3" -m pip install "${PIP_OPTS[@]}" -r "$REQUIREMENTS" --quiet 2>/dev/null; then
     if "$VENV_DIR/bin/python3" -c "import PyQt6, psutil" 2>/dev/null; then
         warn "Could not check the dependencies against requirements.txt (offline?);"
         echo "         the ones already installed are being kept."
     else
         info "Installing dependencies..."
-        "$VENV_DIR/bin/pip" install --upgrade pip --quiet 2>/dev/null
-        "$VENV_DIR/bin/pip" install -r "$INSTALL_DIR/requirements.txt" --quiet \
-            || die "Could not install the Python dependencies."
+        "$VENV_DIR/bin/python3" -m pip install "${PIP_OPTS[@]}" -r "$REQUIREMENTS" --quiet \
+            || stage_failed "Could not install the Python dependencies (PyQt6, psutil). Installing your distribution's packages for them avoids the download"
     fi
 fi
 "$VENV_DIR/bin/python3" -c "import PyQt6, psutil" 2>/dev/null \
-    || die "PyQt6 and psutil are still not importable after installation."
+    || stage_failed "PyQt6 and psutil are still not importable after installation"
+
+# The markdown-engine edition lists Qt WebEngine in its requirements. Where the
+# venv uses the distribution's PyQt6, pip counts PyQt6 as installed and puts
+# only the engine in the venv - in a PyQt6 folder of its own that Python never
+# looks in, because the distribution's comes with the package's __init__.py.
+# So when the engine does not import, the whole PyQt6 set is installed into
+# the venv, where it is found first. Once there, later updates leave it be.
+if grep -qi '^PyQt6-WebEngine' "$STAGE/requirements.txt" \
+        && ! "$VENV_DIR/bin/python3" -c "import PyQt6.QtWebEngineWidgets" 2>/dev/null; then
+    info "Installing Qt WebEngine for the Markdown viewer (about 120 MB)..."
+    # One requirement per line, its first word only: nothing else on a line
+    # may become an argument to pip.
+    mapfile -t ENGINE_SET < <(grep -iE '^PyQt6' "$STAGE/requirements.txt" | awk '{print $1}')
+    if ! "$VENV_DIR/bin/python3" -m pip install "${PIP_OPTS[@]}" --quiet --ignore-installed \
+            "${ENGINE_SET[@]}" \
+            || ! "$VENV_DIR/bin/python3" -c "import PyQt6.QtWebEngineWidgets" 2>/dev/null; then
+        warn "Qt WebEngine could not be installed; the Markdown viewer will"
+        echo "         show diagrams and math as their source."
+    fi
+fi
+
+# ---- the swap ---------------------------------------------------------------
+
+# Only now, with the new files complete and their dependencies in place: a
+# download that fails or a full disk has to leave the old version running,
+# not new code on old dependencies.
+# Everything except the venv and the staging directory goes, including the
+# package directory itself: a module deleted from the source must not stay
+# installed and importable forever.
+find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name venv ! -name .new \
+    -exec rm -rf -- {} + 2>/dev/null
+for item in "$STAGE"/* "$STAGE"/.[!.]*; do
+    [ -e "$item" ] || continue
+    mv -- "$item" "$INSTALL_DIR/" || die "Could not move $(basename "$item") into place."
+done
+rmdir -- "$STAGE" 2>/dev/null
+true
 
 # ---- launcher ---------------------------------------------------------------
 
+# A home folder may have a space in its name, or a quote, a dollar sign, a
+# percent sign. Each file written below has its own rules for those, and a
+# path pasted in as it is breaks the file or - in a shell script - becomes
+# part of the program.
+
+# One word of a desktop entry's Exec line, by the entry rules: quoted when it
+# has anything but plain characters; inside the quotes " \` \$ and \ take a
+# backslash, itself written twice because a key's value is unescaped once
+# before the Exec rules read it; % doubled so it is no field code.
+desktop_quote() {
+    local word=$1
+    case "$word" in *[[:cntrl:]]*) return 1 ;; esac
+    word=${word//%/%%}
+    if [[ $word =~ ^[A-Za-z0-9_./+@:,=%-]+$ ]]; then
+        printf '%s' "$word"
+        return 0
+    fi
+    word=${word//\\/\\\\\\\\}
+    word=${word//\"/\\\\\"}
+    word=${word//\`/\\\\\`}
+    word=${word//\$/\\\\\$}
+    printf '"%s"' "$word"
+}
+
+# A template with @EXEC@ replaced, written to a file. Python does the
+# replacing: sed and the shell both give some characters a meaning there.
+fill_template() {  # template destination replacement
+    python3 - "$1" "$2" "$3" <<'PYEOF'
+import sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    text = handle.read()
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(text.replace("@EXEC@", sys.argv[3]))
+PYEOF
+}
+
 LAUNCHER_FILE="$BIN_DIR/ksyssupervisor"
+LAUNCHER_EXEC=$(desktop_quote "$LAUNCHER_FILE") \
+    || die "The installation path contains a control character: $LAUNCHER_FILE"
+printf -v INSTALL_DIR_QUOTED '%q' "$INSTALL_DIR"
 info "Creating the launcher at $LAUNCHER_FILE..."
 cat > "$LAUNCHER_FILE" <<EOF || die "Could not write the launcher."
 #!/usr/bin/env bash
 # KSysSupervisor launcher wrapper
-APP_DIR="$INSTALL_DIR"
+APP_DIR=$INSTALL_DIR_QUOTED
 exec "\$APP_DIR/venv/bin/python3" "\$APP_DIR/KSysSupervisor.py" "\$@"
 EOF
-chmod +x "$LAUNCHER_FILE"
+chmod 755 "$LAUNCHER_FILE"
 
 # ---- desktop entry and icons ------------------------------------------------
 
@@ -417,7 +507,7 @@ Type=Application
 Name=KSysSupervisor
 GenericName=Hardware Monitor
 Comment=HWMonitor-style hardware and sensor monitor for Linux
-Exec=$LAUNCHER_FILE
+Exec=$LAUNCHER_EXEC
 Icon=ksyssupervisor
 Terminal=false
 Categories=System;Monitor;Qt;
@@ -428,7 +518,7 @@ Actions=DiskUtility;
 
 [Desktop Action DiskUtility]
 Name=Disk Utility
-Exec=$LAUNCHER_FILE --disk-utility
+Exec=$LAUNCHER_EXEC --disk-utility
 Icon=drive-harddisk
 EOF
 chmod 644 "$DESKTOP_FILE"
@@ -439,15 +529,35 @@ SOLID_SRC="$SOURCE_DIR/packaging/ksyssupervisor_diskutility.desktop"
 SOLID_FILE="$SOLID_DIR/ksyssupervisor_diskutility.desktop"
 if [ -f "$SOLID_SRC" ]; then
     if mkdir -p "$SOLID_DIR" \
-            && sed "s|@EXEC@|$LAUNCHER_FILE|g" "$SOLID_SRC" > "$SOLID_FILE"; then
+            && fill_template "$SOLID_SRC" "$SOLID_FILE" "$LAUNCHER_EXEC"; then
         chmod 644 "$SOLID_FILE"
     else
         warn "Could not add the Disk Utility to the drives' right-click menu."
     fi
 fi
 
+# The Markdown viewer in the file manager's "Open With" list for .md files,
+# in the editions that have it. Listed, never made the default: the viewer's
+# Help menu does that when asked. An update to the standard edition takes a
+# stale entry away again.
+MARKDOWN_SRC="$INSTALL_DIR/packaging/ksyssupervisor-markdown.desktop"
+MARKDOWN_FILE="$DESKTOP_DIR/ksyssupervisor-markdown.desktop"
+if [ -f "$INSTALL_DIR/ksyssupervisor/mdwindow.py" ] && [ -f "$MARKDOWN_SRC" ]; then
+    if fill_template "$MARKDOWN_SRC" "$MARKDOWN_FILE" "$LAUNCHER_EXEC"; then
+        chmod 644 "$MARKDOWN_FILE"
+    else
+        warn "Could not add the Markdown viewer to \"Open With\"."
+    fi
+else
+    rm -f "$MARKDOWN_FILE"
+fi
+
+# A per-user file, so only when installing as that user: as root this is
+# either root's own file, or - with the caller's HOME kept - the user's,
+# which sed would replace with one the user can no longer write.
 KMENU_FILE="${XDG_CONFIG_HOME:-${USER_HOME:-$HOME}/.config}/menus/applications-kmenuedit.menu"
-if [ -f "$KMENU_FILE" ] && grep -q "ksyssupervisor.desktop" "$KMENU_FILE" 2>/dev/null; then
+if [ "$(id -u)" -ne 0 ] && [ -f "$KMENU_FILE" ] \
+        && grep -q "ksyssupervisor.desktop" "$KMENU_FILE" 2>/dev/null; then
     sed -i '/<Filename>ksyssupervisor\.desktop<\/Filename>/d' "$KMENU_FILE" 2>/dev/null
 fi
 
@@ -487,9 +597,9 @@ PROBLEMS=()
 # Importing the package is what actually proves the install works; a copied
 # tree that cannot be imported would otherwise be reported as a success.
 if ! "$VENV_DIR/bin/python3" -c "
-import sys; sys.path.insert(0, '$INSTALL_DIR')
+import sys; sys.path.insert(0, sys.argv[1])
 import ksyssupervisor; print('    version', ksyssupervisor.APP_VERSION)
-" 2>/dev/null; then
+" "$INSTALL_DIR" 2>/dev/null; then
     PROBLEMS+=("the installed package cannot be imported")
 fi
 

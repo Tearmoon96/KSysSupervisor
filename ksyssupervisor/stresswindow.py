@@ -8,7 +8,6 @@ The rules about what may be run live in stress.py; this is presentation, plus
 the safety choice the user has to make before anything starts.
 """
 
-import time
 
 from PyQt6.QtCore import QSettings, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QFont
@@ -94,7 +93,9 @@ class StressWindow(QWidget):
         self._peak = {}
         self._stopped_by_limit = False
         self._was_enabled = {}
-        self._last_sample = None
+        # The limit itself: fed on the thread the readings arrive on, so
+        # that it holds while this window is kept from painting.
+        self._guard = stress.LimitGuard(timeout=lambda: SAMPLE_TIMEOUT_S)
 
         # The graphs beside the controls. History is the main window's store,
         # recorded from startup, so the strips open onto the minutes before
@@ -154,6 +155,12 @@ class StressWindow(QWidget):
                               "is stopped first, after asking."))
         buttons.addWidget(close)
         layout.addLayout(buttons)
+
+        # Both can be changed while a test runs.
+        self.limit_spin.valueChanged.connect(
+            lambda _value: self._guard.set_limit(self._limit()))
+        self.abort_choice.toggled.connect(
+            lambda _on: self._guard.set_limit(self._limit()))
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
@@ -542,10 +549,10 @@ class StressWindow(QWidget):
 
         self._peak = {}
         self._stopped_by_limit = False
-        self._last_sample = time.monotonic()
         self.session = stress.StressSession(config, self.topology,
                                             self._selected_gpu())
         self.session.start()
+        self._guard.arm(self.session.halt, self._limit())
         self._set_running(True)
         self._graph_hardware(config)
         log.info("Stress test started: %s", config)
@@ -584,7 +591,13 @@ class StressWindow(QWidget):
         box.setEscapeButton(QMessageBox.StandardButton.No)
         return box.exec() == QMessageBox.StandardButton.Yes
 
+    def _limit(self):
+        """The limit to stop at, or None when only warning was chosen."""
+        return self.limit_spin.value() if self.abort_choice.isChecked() \
+            else None
+
     def stop(self):
+        self._guard.disarm()
         if self.session is not None:
             self.session.stop()
             self.session = None
@@ -703,64 +716,57 @@ class StressWindow(QWidget):
         Reused rather than read again here: the limit has to act on exactly the
         numbers the user is watching, and a second reader would drift from them.
         """
-        temperatures = {}
-        for reading in getattr(sample, "readings", ()):
-            if reading.group == "Temperatures":
-                temperatures[reading.uid] = (reading.label, reading.value)
-                if reading.value > self._peak.get(reading.uid, (None, -273))[1]:
-                    self._peak[reading.uid] = (reading.label, reading.value)
+        temperatures = self._temperatures_of(sample)
+        for uid, (label, value) in temperatures.items():
+            if value > self._peak.get(uid, (None, -273))[1]:
+                self._peak[uid] = (label, value)
         if temperatures:
             self._temperatures = temperatures
-            self._last_sample = time.monotonic()
-        self._check_limit()
+        # Normally the guard has had these already, straight from the
+        # worker's thread; given again here they change nothing.
+        self._guard.feed(temperatures)
+        self._report_guard()
 
-    def _readings_have_stopped(self):
-        """Stop the test if the temperature limit has gone blind.
+    @staticmethod
+    def _temperatures_of(sample):
+        """{reading: (label, celsius)} of a sample. Touches no widget."""
+        return {reading.uid: (reading.label, reading.value)
+                for reading in getattr(sample, "readings", ())
+                if reading.group == "Temperatures"}
 
-        Only matters when automatic stopping was chosen: that choice is the
-        user's reason for trusting the test unattended, and it is worth nothing
-        once readings stop arriving. Warn-only was already an informed decision
-        to watch it themselves, so nothing is taken away there.
+    def feed_guard(self, sample):
+        """The same sample for the limit, on the worker's own thread.
+
+        Connected directly, so it runs there and not here: the limit must
+        act while this window's thread is busy with something else. It
+        therefore touches nothing of the window but the guard.
         """
-        if not self.abort_choice.isChecked() or self._last_sample is None:
-            return False
-        if time.monotonic() - self._last_sample < SAMPLE_TIMEOUT_S:
-            return False
+        self._guard.feed(self._temperatures_of(sample))
 
+    def _report_guard(self):
+        """Say so when the limit has ended the test. The loads were told
+        to stop the moment it tripped; this sees them gone and reports."""
+        why = self._guard.tripped
+        if why is None or self.session is None:
+            return False
         self._stopped_by_limit = True
         self.stop()
-        self.status.setText(
-            "Stopped: no temperature readings for %d seconds, so the %d °C "
-            "limit could no longer be enforced.%s"
-            % (SAMPLE_TIMEOUT_S, self.limit_spin.value(), self._peak_summary()))
-        log.warning("Stress test stopped: sensor readings stopped arriving")
+        if why[0] == stress.LimitGuard.SILENT:
+            self.status.setText(
+                "Stopped: no temperature readings for %d seconds, so the "
+                "%d °C limit could no longer be enforced.%s"
+                % (why[1], why[2], self._peak_summary()))
+        else:
+            self.status.setText(
+                "Stopped: %s reached %.0f °C, at or above the %d °C "
+                "limit.%s" % (why[1], why[2], why[3], self._peak_summary()))
         return True
-
-    def _check_limit(self):
-        if self.session is None or not self.session.running:
-            return
-        if not self.abort_choice.isChecked():
-            return
-        limit = self.limit_spin.value()
-
-        over = [(label, value) for label, value in self._temperatures.values()
-                if value >= limit]
-        if not over:
-            return
-
-        label, value = max(over, key=lambda kv: kv[1])
-        self._stopped_by_limit = True
-        self.stop()
-        self.status.setText(
-            "Stopped: %s reached %.0f °C, at or above the %d °C "
-            "limit.%s" % (label, value, limit, self._peak_summary()))
-        log.warning("Stress test stopped: %s at %.1f C (limit %d)",
-                    label, value, limit)
 
     def _refresh(self):
         if self.session is None:
             return
-        if self._readings_have_stopped():
+        self._guard.check()
+        if self._report_guard():
             return
         if not self.session.running:
             # Every worker exited on its own - an allocation failed, or a child

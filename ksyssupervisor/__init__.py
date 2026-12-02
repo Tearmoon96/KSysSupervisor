@@ -11,6 +11,7 @@ import os
 import sys
 import shutil
 import logging
+import logging.handlers
 import subprocess
 
 
@@ -18,7 +19,7 @@ APP_NAME = "KSysSupervisor"
 #: The one place the version lives. The release script, the AppImage build,
 #: --version, Diagnostics and the update check all read it from here; a release
 #: is tagged "v" + this.
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 #: The GitHub repository releases are published to, as "owner/name". The update
 #: check asks this repository for its latest release.
@@ -61,10 +62,15 @@ def setup_logging(debug=False):
     path = log_file_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        # Keep the log from growing without bound; this runs on a 1s timer.
-        if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
-            os.replace(path, path + ".1")
-        handler = logging.FileHandler(path, encoding="utf-8")
+        # The log is the user's own: created readable by nobody else, and
+        # never written through a link someone left at its name.
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                         os.O_NOFOLLOW, 0o600))
+        # Kept from growing without bound while the application runs, not
+        # only when it starts: it can stay open for weeks, and a failing
+        # sensor logs on a one second timer.
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
         handler.setFormatter(fmt)
         log.addHandler(handler)
     except OSError as exc:

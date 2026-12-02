@@ -33,6 +33,13 @@ from . import diskrecover
 #: Parts of an archive larger than this are left out rather than unpacked
 #: into memory.
 BIGGEST_PART = 512 * 1024 * 1024
+#: Where rebuilding an archive stops: this much unpacked, or this many
+#: parts. An archive can be made to unpack into far more than any drive
+#: holds; what a person keeps in one stays well under both.
+BIGGEST_WHOLE = 16 * 1024 * 1024 * 1024
+MOST_PARTS = 200_000
+#: How much of a file is read at a time.
+PIECE = 1024 * 1024
 LOCAL = b"PK\x03\x04"
 MARKS = (LOCAL, b"PK\x01\x02", b"PK\x05\x06", b"PK\x07\x08")
 
@@ -44,10 +51,51 @@ def repaired_name(path):
     return "%s (repaired).%s" % (stem, extension)
 
 
-def _next_mark(data, start):
-    found = [data.find(mark, start) for mark in MARKS]
-    found = [place for place in found if place >= 0]
-    return min(found) if found else len(data)
+def free_name(path):
+    """`path`, or the first numbered variant of it that nothing has yet.
+
+    A repaired copy never takes the place of a file that is there: the
+    folder may hold an earlier repair, or a recovered file that happens to
+    be called "... (repaired)".
+    """
+    stem, dot, extension = path.rpartition(".")
+    if not dot or "/" in extension:
+        stem, dot, extension = path, "", ""
+    found, serial = path, 1
+    while os.path.lexists(found):
+        serial += 1
+        found = "%s (%d)%s%s" % (stem, serial, dot, extension)
+    return found
+
+
+def _new_file(path):
+    """A file made here and now, for writing; never one that was there,
+    and never through a link."""
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW, 0o644), "wb")
+
+
+def _next_mark(data, start, known=None):
+    """Where the next of the archive's marks is, from `start` on.
+
+    `known` remembers, for each mark, where it was last looked for from
+    and where it was found. An archive that lost its end has none of the
+    end's marks left, and looking for them again from every part read the
+    whole file once per part.
+    """
+    known = {} if known is None else known
+    nearest = len(data)
+    for mark in MARKS:
+        # What is remembered still holds for any place between where the
+        # search began and where it ended.
+        since, place = known.get(mark, (0, -1))
+        if not since <= start <= place:
+            place = data.find(mark, start)
+            if place < 0:
+                place = len(data)
+            known[mark] = (start, place)
+        nearest = min(nearest, place)
+    return nearest
 
 
 def zip_parts(data):
@@ -59,6 +107,7 @@ def zip_parts(data):
     with None for those, so they can be counted.
     """
     place = data.find(LOCAL)
+    known = {}
     while 0 <= place <= len(data) - 30:
         (_sig, _version, flags, method, _time, _date, crc, packed, size,
          name_length, extra_length) = struct.unpack(
@@ -73,7 +122,8 @@ def zip_parts(data):
             continue
         unknown = bool(flags & 8) or packed in (0xFFFFFFFF,) or (
             packed == 0 and size == 0 and method != 0)
-        limit = _next_mark(data, start) if unknown else start + packed
+        limit = _next_mark(data, start, known) if unknown \
+            else start + packed
         limit = min(limit, len(data))
         content = None
         try:
@@ -109,12 +159,13 @@ def rebuild_zip(path, target):
     """Write the whole parts of a damaged archive into a new one.
     Returns (parts kept, parts lost)."""
     kept = lost = 0
+    unpacked = 0
     with open(path, "rb") as handle:
         if os.fstat(handle.fileno()).st_size == 0:
             return 0, 0
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            with zipfile.ZipFile(target, "w",
-                                 zipfile.ZIP_DEFLATED) as archive:
+            with _new_file(target) as out, zipfile.ZipFile(
+                    out, "w", zipfile.ZIP_DEFLATED) as archive:
                 seen = set()
                 for name, content in zip_parts(data):
                     if content is None:
@@ -122,8 +173,14 @@ def rebuild_zip(path, target):
                         continue
                     if name in seen:
                         continue
+                    if kept >= MOST_PARTS \
+                            or unpacked + len(content) > BIGGEST_WHOLE:
+                        # Counted as lost, and the rest not looked at.
+                        lost += 1
+                        break
                     seen.add(name)
                     archive.writestr(name, content)
+                    unpacked += len(content)
                     kept += 1
     if not kept:
         os.unlink(target)
@@ -157,16 +214,20 @@ def rebuild_pdf(path, target, tools=None, run=subprocess.run):
         if done.returncode in good and os.path.exists(target) \
                 and os.path.getsize(target) > 0:
             return True
-        try:
-            os.unlink(target)
-        except OSError:
-            pass
+        _discard(target)
     return False
+
+
+def _discard(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def close_jpeg(path, target):
     """A JPEG that lost its end, with the end marker put back."""
-    with open(path, "rb") as source, open(target, "wb") as out:
+    with open(path, "rb") as source, _new_file(target) as out:
         shutil.copyfileobj(source, out)
         out.write(b"\xff\xd9")
     return True
@@ -183,7 +244,7 @@ def embedded_preview(path, target, smallest=2048):
         if end < 0:
             return False
         if end + 2 - start >= smallest:
-            with open(target, "wb") as out:
+            with _new_file(target) as out:
                 out.write(head[start:end + 2])
             return True
         start = head.find(b"\xff\xd8\xff", start + 3)
@@ -193,11 +254,14 @@ def embedded_preview(path, target, smallest=2048):
 def close_png(path, target):
     """A PNG cut back to its last complete part and ended properly.
     True when any picture data is left."""
-    kept = [b"\x89PNG\r\n\x1a\n"]
+    start = b"\x89PNG\r\n\x1a\n"
+    # First where the last whole part ends, then that much copied across:
+    # a picture is never held in memory whole.
     data = False
     with open(path, "rb") as handle:
-        if handle.read(8) != kept[0]:
+        if handle.read(8) != start:
             return False
+        good = 8
         while True:
             head = handle.read(8)
             if len(head) < 8:
@@ -205,19 +269,32 @@ def close_png(path, target):
             length, kind = struct.unpack(">I4s", head)
             if kind == b"IEND" or length > 1 << 30:
                 break
-            body = handle.read(length)
+            check, left = zlib.crc32(kind), length
+            while left > 0:
+                piece = handle.read(min(left, PIECE))
+                if not piece:
+                    break
+                check = zlib.crc32(piece, check)
+                left -= len(piece)
             crc = handle.read(4)
-            if len(body) < length or len(crc) < 4 \
-                    or zlib.crc32(kind + body) != struct.unpack(">I", crc)[0]:
+            if left > 0 or len(crc) < 4 \
+                    or check != struct.unpack(">I", crc)[0]:
                 break
-            kept.append(head + body + crc)
+            good += 12 + length
             data = data or kind == b"IDAT"
-    if not data:
-        return False
-    kept.append(struct.pack(">I", 0) + b"IEND"
-                + struct.pack(">I", zlib.crc32(b"IEND")))
-    with open(target, "wb") as out:
-        out.write(b"".join(kept))
+        if not data:
+            return False
+        handle.seek(0)
+        with _new_file(target) as out:
+            left = good
+            while left > 0:
+                piece = handle.read(min(left, PIECE))
+                if not piece:
+                    break
+                out.write(piece)
+                left -= len(piece)
+            out.write(struct.pack(">I", 0) + b"IEND"
+                      + struct.pack(">I", zlib.crc32(b"IEND")))
     return True
 
 
@@ -229,7 +306,9 @@ def repair(path):
     """
     extension = path.rsplit(".", 1)[-1].lower() if "." in \
         os.path.basename(path) else ""
-    target = repaired_name(path)
+    # A name nothing has: whatever is at it from here on was made here, and
+    # is the only thing taken away again when the repair fails.
+    target = free_name(repaired_name(path))
     try:
         if extension in diskrecover.ZIP_FAMILY:
             kept, lost = rebuild_zip(path, target)
@@ -254,9 +333,10 @@ def repair(path):
                 close_jpeg(path, target)
                 return target, ("Its missing end was put back: viewers "
                                 "now show the part that survived.")
-            preview = repaired_name(path).replace("(repaired)", "(preview)")
-            if embedded_preview(path, preview):
-                return preview, ("The picture itself is lost, but the "
+            target = free_name(
+                repaired_name(path).replace("(repaired)", "(preview)"))
+            if embedded_preview(path, target):
+                return target, ("The picture itself is lost, but the "
                                  "small preview stored inside it was "
                                  "saved.")
             return "", "Nothing of the picture could be got back."
@@ -266,10 +346,7 @@ def repair(path):
                                 "now show the upper part of the picture.")
             return "", "No whole part of the picture is left."
     except (OSError, MemoryError, ValueError) as exc:
-        try:
-            os.unlink(target)
-        except OSError:
-            pass
+        _discard(target)
         return "", "It could not be repaired: %s." % exc
     return "", "Files of this kind cannot be repaired from here."
 

@@ -18,6 +18,7 @@ Qt-free.
 
 from __future__ import annotations
 
+import bisect
 import struct
 
 RECORD = 1024
@@ -101,6 +102,16 @@ def parse_record(record, where=0):
     data = _fixed_up(record[:RECORD])
     if data is None:
         return None
+    try:
+        return _parsed(data, where)
+    except (struct.error, IndexError):
+        # An attribute that says it goes on past the end of its record:
+        # what is left of something half overwritten. Not a usable record,
+        # and never a reason to lose the rest of the search.
+        return None
+
+
+def _parsed(data, where):
     (sequence, _links, first, flags, used, _size,
      base) = struct.unpack_from("<HHHHIIQ", data, 16)
     if base & 0xFFFFFFFFFFFF or first < 42 or used > RECORD or used < first:
@@ -120,6 +131,12 @@ def parse_record(record, where=0):
         if kind == ATTR_END or length < 16 or place + length > used:
             break
         resident = data[place + 8] == 0
+        # The fixed part of an attribute: 24 bytes kept in the record, 64
+        # when its contents are elsewhere. One shorter than that has
+        # nothing to read.
+        if length < (24 if resident else 64):
+            place += length
+            continue
         named = data[place + 9] != 0
         attr_flags = struct.unpack_from("<H", data, place + 12)[0]
         if kind == ATTR_FILE_NAME and resident:
@@ -194,7 +211,7 @@ def _table_maps(records):
     return maps
 
 
-def _number_of(record, maps, numbered):
+def _number_of(record, maps, numbered, places):
     """The record number of a record that does not state its own: from the
     table's list of places, else counted on from the nearest numbered record
     in front of it. None when neither tells."""
@@ -202,9 +219,11 @@ def _number_of(record, maps, numbered):
     for start, end, first in maps:
         if start <= where < end and not (where - start) % RECORD:
             return first + (where - start) // RECORD
-    places = [w for w in numbered if w < where]
-    if places:
-        anchor = max(places)
+    # `places` is sorted, so the nearest one in front is found without
+    # going through them all: a drive can hold millions of records.
+    index = bisect.bisect_left(places, where)
+    if index:
+        anchor = places[index - 1]
         gap = where - anchor
         if gap % RECORD == 0 and gap // RECORD <= NEAREST:
             return numbered[anchor] + gap // RECORD
@@ -237,9 +256,11 @@ def read_records(path):
         maps = _table_maps(every)
         numbered = {record["where"]: record["number"] for record in every
                     if record["number"] is not None}
+        places = sorted(numbered)
         for record in every:
             if record["number"] is None:
-                record["number"] = _number_of(record, maps, numbered)
+                record["number"] = _number_of(record, maps, numbered,
+                                              places)
     for record in every:
         if record["number"] is None:
             continue

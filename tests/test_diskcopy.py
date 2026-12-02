@@ -599,6 +599,160 @@ class ImageCreateTest(ImageCase):
                       self.refused(self.ask("image_create", "nvme0n1")))
 
 
+class RescueImageTest(ImageCase):
+    """Rescuing a failing drive into an image with ddrescue, which runs as
+    root: the image and its map are in the user's folder, and nothing there
+    may lead root's writing anywhere else."""
+
+    def setUp(self):
+        super().setUp()
+        self.mapfile = self.image + ".map"
+        self.victim = os.path.join(self.root, "system-file")
+        with open(self.victim, "w") as handle:
+            handle.write("belongs to the system")
+        self.tools.makes["ddrescue"] = self.ddrescue
+        self.swap = None
+
+    def ddrescue(self, args):
+        """What ddrescue does: copy the source into the image and write the
+        map - through the paths it was given, as the real one does."""
+        source, out, record = args[-3:]
+        if self.swap:
+            self.swap()
+        with open(source, "rb") as handle:
+            data = handle.read()
+        with open(out, "r+b") as handle:
+            handle.write(data)
+        with open(record, "w") as handle:
+            handle.write("# Mapfile\n0x0 +\n0x0 0x%x +\n" % len(data))
+
+    def rescue(self, **fields):
+        return self.helper.op_rescue_image(self.ask("rescue_image", "sdx",
+                                                    **fields))
+
+    def victim_untouched(self):
+        with open(self.victim) as handle:
+            self.assertEqual(handle.read(), "belongs to the system")
+
+    def test_the_drive_is_rescued_into_the_image(self):
+        result = self.rescue()
+        with open(self.image, "rb") as handle:
+            self.assertEqual(handle.read(), self.data("sdx"))
+        self.assertEqual((result["rescued"], result["missing"]), (4 * MIB, 0))
+        self.assertTrue(os.path.isfile(self.mapfile))
+
+    def test_ddrescue_gets_open_files_not_names(self):
+        self.rescue()
+        for args in self.tools.of("ddrescue"):
+            self.assertNotIn(self.image, args)
+            self.assertNotIn(self.mapfile, args)
+            self.assertTrue(args[-2].startswith("/dev/fd/"))
+            self.assertTrue(args[-1].startswith("/dev/fd/"))
+        self.assertEqual(len(self.tools.options["pass_fds"]), 2)
+
+    def test_names_swapped_for_links_after_opening_lead_nowhere(self):
+        def swap():
+            for name in (self.image, self.mapfile):
+                os.remove(name)
+                os.symlink(self.victim, name)
+        self.swap = swap
+        self.rescue()
+        self.victim_untouched()
+
+    def test_a_link_at_the_maps_name_is_refused(self):
+        os.symlink(self.victim, self.mapfile)
+        self.assertIn("in the way", self.refused(self.ask("rescue_image", "sdx")))
+        self.victim_untouched()
+        self.assertFalse(os.path.lexists(self.image))
+        self.assertEqual(self.tools.of("ddrescue"), [])
+
+    def test_an_old_map_is_not_taken_for_this_image(self):
+        with open(self.mapfile, "w") as handle:
+            handle.write("# an earlier rescue\n")
+        self.assertIn("in the way", self.refused(self.ask("rescue_image", "sdx")))
+        self.assertFalse(os.path.lexists(self.image))
+
+    def test_an_existing_image_is_not_overwritten(self):
+        self.rescue()
+        self.assertIn("already exists",
+                      self.refused(self.ask("rescue_image", "sdx")))
+
+    def test_a_link_at_the_images_name_is_refused(self):
+        os.symlink(self.victim, self.image)
+        self.assertIn("already exists",
+                      self.refused(self.ask("rescue_image", "sdx")))
+        self.victim_untouched()
+
+    def test_carrying_on_through_a_link_is_refused(self):
+        for linked in (self.image, self.mapfile):
+            for name in (self.image, self.mapfile):
+                if os.path.lexists(name):
+                    os.remove(name)
+            open(self.image if linked == self.mapfile else self.mapfile,
+                 "w").close()
+            os.symlink(self.victim, linked)
+            text = self.refused(self.ask("rescue_image", "sdx", resume=True))
+            self.assertIn("is a link", text)
+            self.victim_untouched()
+        self.assertEqual(self.tools.of("ddrescue"), [])
+
+    def test_carrying_on_needs_an_ordinary_file(self):
+        os.mkfifo(self.image)
+        open(self.mapfile, "w").close()
+        self.assertIn("not an ordinary file",
+                      self.refused(self.ask("rescue_image", "sdx", resume=True)))
+
+    def test_carrying_on_without_the_files_is_refused(self):
+        self.assertIn("no unfinished image",
+                      self.refused(self.ask("rescue_image", "sdx", resume=True)))
+
+    def test_carrying_on_uses_the_files_that_are_there(self):
+        self.rescue()
+        self.tools.calls.clear()
+        result = self.rescue(resume=True)
+        self.assertEqual(result["rescued"], 4 * MIB)
+        self.assertEqual(len(self.tools.of("ddrescue")), 2)
+
+    def test_nothing_is_left_open(self):
+        before = set(os.listdir("/proc/self/fd"))
+        self.rescue()
+        os.symlink(self.victim, self.mapfile + "x")
+        self.refused(self.ask("rescue_image", "sdx", resume=True,
+                              path=self.image + "x"))
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+
+class ActingAsTheUserTest(ImageCase):
+    """What the helper does as the user, it does with the user's groups,
+    not with root's still in place."""
+
+    def test_the_users_groups_are_taken_and_given_back(self):
+        calls = []
+        module = self.module
+        with mock.patch.object(module, "invoking_user", lambda: (1000, 1000)), \
+                mock.patch.object(module, "user_groups", lambda owner: [1000, 10]), \
+                mock.patch.object(module.os, "geteuid", lambda: 0), \
+                mock.patch.object(module.os, "getgroups", lambda: [0]), \
+                mock.patch.object(module.os, "setgroups",
+                                  lambda g: calls.append(("groups", list(g)))), \
+                mock.patch.object(module.os, "setegid",
+                                  lambda g: calls.append(("egid", g))), \
+                mock.patch.object(module.os, "seteuid",
+                                  lambda u: calls.append(("euid", u))):
+            with self.helper.as_user():
+                calls.append("inside")
+        self.assertEqual(calls, [("groups", [1000, 10]), ("egid", 1000),
+                                 ("euid", 1000), "inside", ("euid", 0),
+                                 ("egid", 0), ("groups", [0])])
+
+    def test_the_users_groups_are_looked_up(self):
+        import pwd
+        me = pwd.getpwuid(os.getuid())
+        groups = self.module.user_groups((me.pw_uid, me.pw_gid))
+        self.assertIn(me.pw_gid, groups)
+        self.assertEqual(self.module.user_groups((987654, 4321)), [4321])
+
+
 class ImageRestoreTest(ImageCase):
     def setUp(self):
         super().setUp()

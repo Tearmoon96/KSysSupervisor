@@ -256,6 +256,42 @@ class SettingsTest(unittest.TestCase):
                          ["drive-harddisk.svg", "index.theme"])
 
 
+class StageTest(unittest.TestCase):
+    """Where a build puts its files before they go onto the stick."""
+
+    def setUp(self):
+        self.cache = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.cache, True)
+
+    def test_every_build_has_a_folder_of_its_own(self):
+        """Two windows making a stick at once shared one folder, and each
+        began by emptying it under the other."""
+        first = rescuebuild.stage_folder(self.cache)
+        with open(os.path.join(first, "initrd.img"), "w") as handle:
+            handle.write("being built")
+        second = rescuebuild.stage_folder(self.cache)
+        self.assertNotEqual(first, second)
+        self.assertTrue(os.path.isfile(os.path.join(first, "initrd.img")))
+        self.assertEqual(os.path.dirname(second), self.cache)
+        self.assertEqual(stat.S_IMODE(os.stat(second).st_mode), 0o700)
+
+    def test_what_an_interrupted_build_left_is_cleared_once_old(self):
+        import time
+        left = [os.path.join(self.cache, name)
+                for name in ("stage", "stage-abc123")]
+        other = os.path.join(self.cache, "something-else")
+        for path in left + [other]:
+            os.makedirs(path)
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, elsewhere, True)
+        os.symlink(elsewhere, os.path.join(self.cache, "stage-link"))
+        later = time.time() + rescuebuild.STALE_STAGE + 60
+        fresh = rescuebuild.stage_folder(self.cache, now=later)
+        self.assertEqual(sorted(os.listdir(self.cache)), sorted(
+            ["something-else", "stage-link", os.path.basename(fresh)]))
+        self.assertTrue(os.path.isdir(elsewhere))
+
+
 class ToolsTest(unittest.TestCase):
     """Every tool the helper may run is on the stick, or is left off on
     purpose."""
@@ -563,6 +599,61 @@ class InitTest(unittest.TestCase):
         self.assertEqual(env["QT_DEBUG_PLUGINS"], "1")
         self.assertNotIn("XDG_STATE_HOME", rescueinit.app_env({}, False))
 
+    def test_only_a_filesystem_id_is_looked_up_as_the_stick(self):
+        """What follows kss.stick= goes into a path under /dev. Something
+        that is no ID - "../../sda1" - must not be followed to a device."""
+        looked = []
+
+        def exists(path):
+            looked.append(path)
+            return True
+
+        with mock.patch.object(rescueinit.os.path, "exists", exists), \
+                mock.patch.object(rescueinit.os.path, "realpath",
+                                  lambda path: "/dev/sdx1"), \
+                mock.patch.object(rescueinit, "log", lambda text: None):
+            for value in ("../../sda1", "/dev/sda1", "ABCD/../x", "",
+                          "ABCD 1234", "-", "ABCD-"):
+                self.assertIsNone(rescueinit.find_stick(value, wait=0.01),
+                                  value)
+            self.assertEqual(looked, [])
+            for value in ("ABCD-1234",
+                          "0f3a9c1e-2b4d-4e6f-8a1b-3c5d7e9f0a2b"):
+                self.assertEqual(rescueinit.find_stick(value), "/dev/sdx1")
+            self.assertEqual(looked[0], "/dev/disk/by-uuid/ABCD-1234")
+
+    def test_the_shells_line_is_not_kept_open_by_process_one(self):
+        """The shell is started again each time it ends; process 1 kept
+        two more files open for every time."""
+        opened = []
+
+        def fake_open(path, mode="r"):
+            handle = mock.MagicMock()
+            handle.__enter__.return_value = handle
+            handle.__exit__.side_effect = \
+                lambda *_exc: handle.close() and False
+            opened.append((path, mode, handle))
+            return handle
+
+        started = []
+
+        class Popen:
+            pid = 77
+
+            def __init__(self, argv, **options):
+                started.append((argv, options))
+
+        children = rescueinit.Children()
+        with mock.patch.object(rescueinit, "open", fake_open, create=True), \
+                mock.patch.object(rescueinit.subprocess, "Popen", Popen):
+            children.spawn_shell("ttyS1")
+        self.assertEqual(children.shell, 77)
+        self.assertEqual([(p, m) for p, m, _h in opened],
+                         [("/dev/ttyS1", "rb"), ("/dev/ttyS1", "wb")])
+        self.assertIs(started[0][1]["stdin"], opened[0][2])
+        for _path, _mode, handle in opened:
+            handle.close.assert_called()
+
     def test_the_stick_mount_is_a_system_mount_on_both_sides(self):
         self.assertTrue(disks.is_system_mount(rescueinit.STICK_MOUNT))
         self.assertIn(rescueinit.STICK_MOUNT, load_helper().SYSTEM_MOUNTS)
@@ -866,6 +957,40 @@ class StickDialogTest(DiskWindowCase):
         self.addCleanup(dialog.close)
         self.app.processEvents()
         self.assert_dialog_fits(dialog)
+
+    def test_the_system_is_put_together_in_a_folder_of_this_build(self):
+        cache = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, cache, True)
+        # Another window's build, under way in the same place.
+        other = rescuebuild.stage_folder(os.path.join(
+            cache, "KSysSupervisor", "rescue"))
+        built = []
+
+        def build(folder, settings=None, progress=None):
+            built.append(folder)
+            manifest = os.path.join(folder, rescuebuild.MANIFEST_NAME)
+            with open(manifest, "w") as handle:
+                json.dump({"files": {"vmlinuz": {"size": 1, "sha256": "x"}}},
+                          handle)
+            return rescuebuild.Result(folder, "", "", manifest, 1, 1, "zstd",
+                                      [])
+
+        window = self.window()
+        plan = self.dialog().build_plan()
+        ran = []
+        window.run_plan = lambda plan, done=None, failed=None: ran.append(
+            (dict(plan.request), done, failed))
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                mock.patch.object(rescuebuild, "build", build):
+            window._make_stick(plan, rescuebuild.Settings())
+        request, _done, failed = ran[0]
+        self.assertEqual(request["stage"], built[0])
+        self.assertNotEqual(built[0], other)
+        self.assertEqual(os.path.dirname(built[0]), os.path.dirname(other))
+        self.assertTrue(os.path.isdir(other), "the other build's was emptied")
+        failed(None)
+        self.assertFalse(os.path.exists(built[0]))
+        self.assertTrue(os.path.isdir(other))
 
 
 if __name__ == "__main__":

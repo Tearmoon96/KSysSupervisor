@@ -1102,3 +1102,33 @@ def format_size(size):
 def cache_folder():
     base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     return os.path.join(base, APP_NAME, "rescue")
+
+
+#: How old a folder left behind by a build that never finished has to be
+#: before the next build clears it away. A build takes a few minutes.
+STALE_STAGE = 6 * 3600
+
+
+def stage_folder(cache=None, now=None):
+    """A new, private folder for one build to put its files in.
+
+    One per build: two windows making a stick at the same time used to
+    share a single folder, and each began by emptying it under the other.
+    What an interrupted build left behind is cleared once it is old.
+    """
+    import tempfile
+    cache = cache or cache_folder()
+    os.makedirs(cache, exist_ok=True)
+    now = time.time() if now is None else now
+    for name in os.listdir(cache):
+        path = os.path.join(cache, name)
+        if name != "stage" and not name.startswith("stage-"):
+            continue
+        try:
+            if os.path.islink(path) or not os.path.isdir(path) \
+                    or now - os.lstat(path).st_mtime < STALE_STAGE:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+    return tempfile.mkdtemp(prefix="stage-", dir=cache)

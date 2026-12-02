@@ -59,17 +59,26 @@ def command(env=None, app_dir=None):
 def quote(word):
     """One word of an Exec line, quoted by the desktop entry rules.
 
-    Quoted whenever it holds anything but plain characters; inside the
-    quotes a double quote, backtick, dollar sign and backslash are escaped,
-    and a percent sign is doubled so it is not read as a field code.
+    Quoted whenever it holds anything but plain characters. Inside the
+    quotes a double quote, backtick, dollar sign and backslash are escaped
+    with a backslash - and that backslash is itself written twice, because
+    the value of a key is unescaped once before the Exec rules are applied
+    (written once, the desktop refuses the whole entry). A percent sign is
+    doubled so it is not read as a field code.
+
+    A word with a line break or another control character raises OSError:
+    there is no way to write one, and a line break would start a new key.
     """
+    if any(ord(c) < 32 or ord(c) == 127 for c in word):
+        raise OSError("the path of this copy contains a control character")
     word = word.replace("%", "%%")
     plain = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
                 "0123456789-_./+@:,=%")
     if word and all(c in plain for c in word):
         return word
-    for special in ("\\", '"', "`", "$"):
-        word = word.replace(special, "\\" + special)
+    word = word.replace("\\", "\\" * 4)
+    for special in ('"', "`", "$"):
+        word = word.replace(special, "\\\\" + special)
     return '"%s"' % word
 
 

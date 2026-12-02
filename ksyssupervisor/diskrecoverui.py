@@ -11,7 +11,7 @@ import time
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices, QImageReader, QPalette, QPixmap
-from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox,
+from PyQt6.QtWidgets import (QButtonGroup, QCheckBox,
                              QDialogButtonBox, QFileDialog, QGridLayout,
                              QHBoxLayout, QHeaderView,
                              QLabel, QLineEdit, QMessageBox, QPushButton,
@@ -23,7 +23,7 @@ from . import APP_NAME, diskops, diskrecover, diskrepair, disks
 from .diskdialogs import AdviceCard, _FixedWidthDialog, _wrapped
 from .diskmaintainui import _heading
 from .diskwidgets import tool_colour
-from .widgets import Menu, paint_backdrop, tip
+from .widgets import Menu, paint_backdrop, run_blocking, tip
 
 NODE = Qt.ItemDataRole.UserRole
 #: How many rows of one folder are put in the list at a time. A folder of
@@ -266,17 +266,25 @@ class RecoveryResults(QWidget):
 
     `recover`, `deeper` and `save` are called with this window when the user
     asks for those; they do the work and call refresh() or set_entries().
-    `path`: the search file this is kept in.
+    `path`: the search file this is kept in. `work(call)` runs something
+    slow and returns (result, exception); left out, it runs on a thread
+    while this window stays live.
     """
 
     def __init__(self, record, entries, recover=None, deeper=None, save=None,
-                 path=None, parent=None):
+                 path=None, parent=None, work=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.record, self.entries = record, entries
         self.path = path
         self._recover = recover
         self._deeper = deeper
         self._save = save
+        # Reading a recovered file through, or rebuilding one, can take
+        # minutes - an archive made to unpack without end, a PDF tool given
+        # ten minutes a file. Done on the thread that paints, that froze
+        # every window of the application, the stress test's among them.
+        self._work = work or run_blocking
+        self._held = False               # slow work on the entries is running
         self._busy = False
         self._filling = False
         self._watched = None             # a Deep Scan's folder, while it runs
@@ -528,7 +536,7 @@ class RecoveryResults(QWidget):
                 disks.format_size(sum(e.size for e in chosen)))
             if self.entries else "")
         self.go.setEnabled(bool(chosen) and self._recover is not None
-                           and not self._busy)
+                           and not self._busy and not self._held)
         self.go.setToolTip(tip(
             "Recover", "Waits until the Deep Scan has finished: the drive "
             "is read by one thing at a time.", tool_colour())
@@ -538,7 +546,8 @@ class RecoveryResults(QWidget):
         self.deep_button.setVisible(
             "deep" not in (self.record.get("scans") or ())
             and self._deeper is not None)
-        self.deep_button.setEnabled(not self._busy)
+        self.deep_button.setEnabled(not self._busy and not self._held)
+        self.repair_button.setEnabled(not self._held)
         self.save_button.setEnabled(self._save is not None)
         self.open_button.setEnabled(bool(self._folder()))
 
@@ -562,8 +571,15 @@ class RecoveryResults(QWidget):
             lines.append("Was in %s" % entry.folder)
         if entry.file:
             if entry.status == diskrecover.UNKNOWN:
-                entry.status, entry.detail = diskrecover.inspect_file(
-                    entry.file)
+                looked, _error = self._work(
+                    lambda: diskrecover.inspect_file(entry.file))
+                if looked is not None:
+                    entry.status, entry.detail = looked
+                # The window stayed live meanwhile: with another row chosen
+                # or the list built anew, this one is no longer the one to
+                # show, and whatever is has been shown already.
+                if self.tree.currentItem() is not item:
+                    return
             if entry.category == "Pictures":
                 reader = QImageReader(entry.file)
                 reader.setAutoTransform(True)
@@ -629,12 +645,18 @@ class RecoveryResults(QWidget):
 
     # ---- acting -------------------------------------------------------------
 
+    def hold(self, held):
+        """While slow work on the entries runs off this thread, nothing
+        else may be started on them: the window stays live for it."""
+        self._held = bool(held)
+        self._count()
+
     def recover(self):
-        if self._recover is not None and not self._busy:
+        if self._recover is not None and not self._busy and not self._held:
             self._recover(self)
 
     def deeper(self):
-        if self._deeper is not None and not self._busy:
+        if self._deeper is not None and not self._busy and not self._held:
             self._deeper(self)
 
     def save(self):
@@ -662,10 +684,17 @@ class RecoveryResults(QWidget):
     def repair(self):
         """Rebuild what can be rebuilt of the files that came back
         damaged."""
-        self.repair_button.setEnabled(False)
-        done = diskrepair.repair_all(
-            self.entries, lambda a, b: QApplication.processEvents())
-        self.repair_button.setEnabled(True)
+        if self._held:
+            return
+        self.hold(True)
+        try:
+            done, error = self._work(
+                lambda: diskrepair.repair_all(self.entries))
+        finally:
+            self.hold(False)
+        if error is not None:
+            self.tell("The files could not be repaired: %s" % error)
+            return
         fixed = [entry for entry, new, _said in done if new]
         self.refresh()
         self.tell(
@@ -678,6 +707,24 @@ class RecoveryResults(QWidget):
         target = self._folder()
         if target:
             QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+
+def _renamed(device, old, new):
+    """A device path of a drive the system now calls `new` instead of
+    `old`: the drive itself or a partition of it ("sdb1", "nvme0n1p2").
+    Another drive whose name merely begins the same - "sdbc" beside "sdb" -
+    is left as it is."""
+    head = "/dev/" + old
+    if not device.startswith(head):
+        return device
+    rest = device[len(head):]
+    if not rest:
+        return "/dev/" + new
+    number = rest[1:] if rest[0] == "p" and old[-1:].isdigit() else rest
+    if not number.isdigit():
+        return device
+    # A name ending in a digit takes a "p" before the partition's number.
+    return "/dev/%s%s%s" % (new, "p" if new[-1:].isdigit() else "", number)
 
 
 class ArraysDialog(_FixedWidthDialog):
@@ -1156,12 +1203,10 @@ class RecoverActions:
         self._results = RecoveryResults(
             record, entries, recover=self._recover_ticked,
             deeper=self.deeper, save=self.save_search_as, path=path,
-            parent=self)
+            parent=self, work=self._blocking)
         self._results.show()
         if path is None:
-            self.status.setText(
-                "The search is not kept by itself: the place it would go is "
-                "on the drive searched. Use Save Search to keep it.")
+            self.status.setText(diskrecover.unkept_reason())
         return self._results
 
     def _recover_ticked(self, results):
@@ -1203,11 +1248,13 @@ class RecoverActions:
             diskrecover.remove_scratch(scratch)
             diskrecover.move_found(entries, target)
             done = [e for e in entries if e.chosen and e.file]
-            for index, entry in enumerate(done):
-                entry.status, entry.detail = diskrecover.inspect_file(
-                    entry.file)
-                if index % 50 == 0:
-                    QApplication.processEvents()
+            # Read through off this thread, with the results held so that
+            # nothing else is started on them meanwhile.
+            results.hold(True)
+            try:
+                self._blocking(lambda: diskrecover.inspect_all(done))
+            finally:
+                results.hold(False)
             record["recovered"] = list(record.get("recovered") or ()) \
                 + [target]
             results.path = self._keep(record, entries, disk, results.path)
@@ -1234,9 +1281,7 @@ class RecoverActions:
         old = (record.get("drive") or {}).get("name") or ""
         if old and old != disk.name:
             for entry in entries:
-                if entry.device.startswith("/dev/" + old):
-                    entry.device = "/dev/" + disk.name \
-                        + entry.device[len("/dev/" + old):]
+                entry.device = _renamed(entry.device, old, disk.name)
             record["drive"]["name"] = disk.name
         try:
             scratch = diskrecover.scratch_folder()

@@ -6,7 +6,8 @@ maximum since the app started. Very similar to already existing Windows apps.
 
 It also does manual fan control and has a stress test with live graphs. And it
 has a disk utility: every drive and its health at a glance, and formatting
-that's as simple as it is on Windows.
+that's as simple as it is on Windows. Two of the three editions also have a
+Markdown viewer that shows Obsidian notes the way Obsidian does.
 
 <p>
   <img src="https://gist.githubusercontent.com/Tearmoon96/9b04efaf9cb4539e61fc90158f12fd36/raw/tree-layout.png" alt="Tree layout" width="34%">
@@ -18,7 +19,20 @@ that's as simple as it is on Windows.
 ## Installing
 
 Each [release](https://github.com/Tearmoon96/KSysSupervisor/releases) comes in
-two versions. They're the same program.
+three editions, and each edition as an AppImage and as a Python archive:
+
+| Edition | AppImage | Python archive | What's in it |
+|---|---|---|---|
+| Standard | `KSysSupervisor-<version>-x86_64.AppImage` | `KSysSupervisor-<version>.tar.gz` | everything but the Markdown viewer |
+| Markdown | `KSysSupervisor-<version>-markdown-x86_64.AppImage` | `KSysSupervisor-<version>-markdown.tar.gz` | plus the [Markdown viewer](#markdown-viewer) |
+| Markdown + engine | `KSysSupervisor-<version>-markdown-engine-x86_64.AppImage` | `KSysSupervisor-<version>-markdown-engine.tar.gz` | plus Qt WebEngine, so the viewer draws diagrams and math anywhere |
+
+The Markdown viewer needs Qt WebEngine (a whole web browser engine, over 100
+MB) to draw diagrams and math; without it, it shows everything else and leaves
+those as their source. The Markdown edition uses the engine when your
+distribution has it installed (`python3-pyqt6-webengine` on Fedora); the
+Markdown + engine edition brings its own. The AppImages can't use the
+system's, so on the AppImage only the engine edition draws diagrams and math.
 
 **AppImage.** One file with its own Python, PyQt6 and psutil inside, so there's
 nothing to install:
@@ -28,7 +42,7 @@ chmod +x KSysSupervisor-*-x86_64.AppImage
 ./KSysSupervisor-*-x86_64.AppImage
 ```
 
-**Python version** (`KSysSupervisor-<version>.tar.gz`). You can run directly the python file, otherwise it comes with an install
+**Python version** (the `.tar.gz`). You can run directly the python file, otherwise it comes with an install
 script. It uses your distribution's PyQt6 and psutil if you have them, and sets
 up a private virtual environment with them if you don't:
 
@@ -40,7 +54,8 @@ sudo ./install.sh      # for everyone, in /opt/ksyssupervisor
 ```
 
 Either way you get a `ksyssupervisor` command and an entry in the application
-menu. The system-wide install also sets up the two small root helpers, for
+menu (and, in the Markdown editions, the viewer in the file manager's **Open
+With** list for `.md` files). The system-wide install also sets up the two small root helpers, for
 fan control and for the disk utility; with a per-user install the app offers
 to do that the first time you use either.
 
@@ -58,14 +73,15 @@ sudo ./uninstall.sh --fan-control   # only the root helpers
 ### Updates
 
 A few seconds after it starts, KSysSupervisor asks GitHub whether there's a
-newer release. If there is, it downloads it, checks it against the release's
-SHA-256 checksums, replaces the old version and restarts. Your settings, tile
-layouts and names are kept. If it was installed for all users you'll be asked
-for your password; otherwise you won't notice much.
+newer release. If there is, it tells you what's new and asks. Say yes and it
+downloads it, checks it against the release's SHA-256 checksums, replaces the
+old version and restarts. It stays the same edition: a Markdown AppImage is
+replaced by the next Markdown AppImage. Your settings, tile layouts and names
+are kept. If it was installed for all users you'll be asked for your password.
 
-If you'd rather be in charge of that, it's all in the **Help** menu: untick
-**Install Updates Automatically** to be asked first, or **Check for Updates at
-Startup** to stop it checking at all. **Check for Updates...** checks right
+It's all in the **Help** menu: tick **Install Updates Automatically** to skip
+the question, or untick **Check for Updates at Startup** to stop it checking
+at all. **Check for Updates...** checks right
 away. When you run it straight from a git clone it only tells you a new version
 is out, and `git pull` is up to you.
 
@@ -388,6 +404,55 @@ Drive health isn't shown on the stick (it comes from UDisks, which the
 stick doesn't have), and its keyboard is the one your computer uses, with a
 choice of others at the top of the screen.
 
+## Markdown viewer
+
+In the Markdown editions, **Tools → Markdown Viewer** opens `.md` files and
+shows them properly: headings, lists, tables, code in colour, images, and what
+Obsidian adds on top of Markdown - callouts with their icons (`> [!warning]`,
+folded with `-`), `[[links]]` to other notes, `![[embeds]]` of pictures and of
+other notes or one of their sections, `#tags`, `==highlights==`, footnotes,
+`%%comments%%` hidden, and the properties block at the top. With the web engine
+it also draws Mermaid diagrams and LaTeX math (`$...$`, `$$...$$`).
+
+There are two ways to look at a note, on the toolbar or Ctrl+1/2:
+
+- **View**: the note as it's meant to look
+- **Edit**: the text on the left, coloured so the Markdown is easy to read, and
+  on the right a preview that changes as you type and follows where you are
+
+Ctrl+E switches between reading and editing. Ticking a checkbox in the preview
+ticks it in the file (and saves, if you were only reading). A `[[link]]` is
+looked up like Obsidian does, by name anywhere in the vault - the nearest
+folder above the note that has an `.obsidian` folder - and a link to a note
+that doesn't exist yet offers to create it. If someone else changes the file
+while it's open, the viewer follows; if you have unsaved changes it asks first.
+There's also find (Ctrl+F), back and forward between notes, zoom, export to
+PDF, and a light or dark page that follows your desktop's colours.
+
+A note can come from anywhere, so the viewer trusts nothing in it. HTML inside
+a note is rebuilt from a short list of harmless elements, so scripts, frames,
+forms and event handlers never reach the page, and the page itself refuses
+script that isn't the viewer's own. Opening a note contacts nobody: pictures
+from the internet stay off until you tick **View → Load Pictures from the
+Internet**, and nothing but pictures is ever fetched. The preview keeps no
+cookies, cache or history. A link can open a web page, another note or a
+document, but never start a program or a script, and a document outside the
+note's folder is opened only after you say yes.
+
+On Ubuntu 24.04 and later the system doesn't allow the sandbox the web engine
+runs in, so there the viewer shows diagrams and math as their source. **Draw
+Them Anyway...** (or **View → Draw Diagrams Without the Sandbox**) explains
+what running the engine without it would risk and turns it on only once you
+tick that you understand; the status bar then says "No sandbox" for as long as
+it runs that way.
+
+To open notes straight from the file manager, right-click a `.md` file and
+pick **Open With → KSysSupervisor Markdown Viewer** (the AppImage adds that
+entry from **Help → Show in "Open With"**). **Help → Open Markdown Files with
+This Viewer** makes it the default, so a double-click opens it.
+
+![Markdown viewer](https://gist.githubusercontent.com/Tearmoon96/9b04efaf9cb4539e61fc90158f12fd36/raw/markdown-viewer.png)
+
 ## Live graphs
 
 **Tools → Live Graphs** opens a panel on the right of the main window with a
@@ -409,6 +474,7 @@ you open later still shows what happened before.
   --no-dep-check         skip the startup check for optional utilities
   --install-helpers      install the fan control and disk helpers and exit
   --disk-utility [DEV]   open only the Disk Utility, optionally on a device
+  --markdown [FILE...]   open only the Markdown viewer, on these notes
   --version
   ```
 
@@ -425,6 +491,10 @@ you open later still shows what happened before.
   it) and, for each filesystem you want to create, its tools: `e2fsprogs`,
   `dosfstools`, `exfatprogs`, `ntfs-3g` or `ntfsprogs`, `btrfs-progs`,
   `xfsprogs`, `f2fs-tools`. The ones that are missing are simply greyed out
+- For the Markdown viewer's diagrams and math, with the Markdown edition's
+  Python version: Qt WebEngine for PyQt6 - `python3-pyqt6-webengine` on Fedora,
+  `python3-pyqt6.qtwebengine` on Debian and Ubuntu, `python-pyqt6-webengine` on
+  Arch
 
 The AppImage doesn't carry libGL or graphics drivers on purpose, it uses your
 system's. A bundled stack would run the GPU stress test on a software renderer.
@@ -455,8 +525,9 @@ files in a temporary folder: it formats them with every filesystem and checks
 each result with `blkid`, `fsck` and a mount. No real drive is touched.
 
 To build it yourself: `./packaging/build-appimage.sh` makes the AppImage in
-`dist/`, and `./packaging/make-release.sh` builds a full release in `release/`
-(the Python archive, the AppImage and `SHA256SUMS`).
+`dist/` (`--edition` picks which), and `./packaging/make-release.sh` builds a
+full release in `release/`: the Python archive and the AppImage of all three
+editions, and `SHA256SUMS`. `--out DIR` builds it somewhere else.
 
 ## License
 
@@ -470,3 +541,8 @@ copyright Tearmoon96, all rights reserved. It can only be shipped with unmodifie
 copies of KSysSupervisor, it can't be used in other projects, and forks or
 modified versions have to replace it with their own. Details in
 [LICENSE](LICENSE).
+
+The Markdown viewer bundles three libraries that keep their own licenses, in
+`ksyssupervisor/mdassets/` with their license files beside them: Mermaid and
+KaTeX (MIT) and Lucide's icons (ISC). The markdown-engine edition also bundles
+Qt WebEngine, under Qt's LGPL, as the PyQt6 wheels ship it.

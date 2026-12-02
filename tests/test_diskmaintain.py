@@ -6,6 +6,7 @@ tests/verify-disk-tools.py on loop devices.
 """
 
 import errno
+import json
 import os
 import sys
 import unittest
@@ -971,6 +972,34 @@ class HealthWatchTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.watch().poll()                  # the next start of the program
         self.assertEqual(len(self.sent), 1)
+
+    def test_a_damaged_record_of_what_was_announced_does_not_stop_it(self):
+        """Whatever the file holds, the watch goes on: one value it could
+        not read used to end every later look at the drives."""
+        os.makedirs(os.path.dirname(self.path))
+        for kept in ('{"S1": "bad", "S2": null}', '{"S1": [2], "S2": {}}',
+                     '{"S1": 99, "S2": -1}', '{"S1": true}'):
+            self.sent = []
+            with open(self.path, "w") as handle:
+                handle.write(kept)
+            self.health["sda"] = diskhealth.Health(
+                status=diskhealth.CAUTION, reasons=["One bad sector."])
+            self.watch().poll()
+            self.assertEqual(len(self.sent), 1, kept)
+            with open(self.path) as handle:
+                self.assertEqual(json.load(handle)["S1"], 1)
+
+    def test_the_notification_text_cannot_be_read_as_an_option(self):
+        seen = []
+        with mock.patch.object(diskhealth.shutil, "which",
+                               lambda name: "/usr/bin/" + name), \
+                mock.patch.object(diskhealth.subprocess, "run",
+                                  lambda argv, **_k: seen.append(argv)):
+            diskhealth.desktop_notify("Drive health: Caution",
+                                      "--help (sdb). One bad sector.")
+        argv = seen[0]
+        self.assertEqual(argv[-3:], ["--", "Drive health: Caution",
+                                     "--help (sdb). One bad sector."])
 
     def test_a_drive_that_recovered_is_announced_again_if_it_relapses(self):
         self.health["sda"] = diskhealth.Health(status=diskhealth.CAUTION)

@@ -19,9 +19,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT = ("Noto Sans", 10)                 # Plasma's default
 STYLE = "Breeze"
 sys.path[:0] = [ROOT, ROOT + "/tests"]
-from PyQt6.QtCore import QPoint
+from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtWidgets import (QApplication, QAbstractButton, QLabel, QWidget,
-                             QLineEdit, QComboBox)
+                             QLineEdit, QComboBox, QToolButton)
 from PyQt6.QtGui import QFont
 app = QApplication.instance() or QApplication([])
 # Measured as on the desktop: Plasma's font and style, not offscreen's.
@@ -43,6 +43,9 @@ def audit(top, where):
             if cls in ("ElidingLabel",):
                 continue
             problem = None
+            if isinstance(w, QToolButton) and not w.icon().isNull() and \
+                    w.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly:
+                continue                         # its text is never drawn
             if isinstance(w, QAbstractButton) and text_of(w):
                 # The text itself, not the style's least width for a button.
                 text = w.fontMetrics().horizontalAdvance(text_of(w).replace("&", ""))

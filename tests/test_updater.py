@@ -12,7 +12,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ksyssupervisor import APP_VERSION, installation, updater
+from ksyssupervisor import APP_VERSION, edition, installation, updater
+
+
+REPO = updater.GITHUB_REPO
 
 
 class FakeResponse(io.BytesIO):
@@ -46,12 +49,13 @@ def release_json(tag="v9.9.9", assets=("SHA256SUMS",), **extra):
     data = {
         "tag_name": tag,
         "body": "What changed",
-        "html_url": "https://github.com/x/y/releases/tag/%s" % tag,
+        "html_url": "https://github.com/%s/releases/tag/%s" % (REPO, tag),
         "draft": False,
         "prerelease": False,
         "assets": [{"name": name,
                     "browser_download_url":
-                        "https://github.com/x/y/releases/download/%s/%s" % (tag, name)}
+                        "https://github.com/%s/releases/download/%s/%s"
+                        % (REPO, tag, name)}
                    for name in assets],
     }
     data.update(extra)
@@ -106,7 +110,141 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("No release", str(caught.exception))
 
 
+class EditionTest(unittest.TestCase):
+    """Each edition updates to itself; the standard one keeps the names every
+    release had before editions, which installed copies look for."""
+
+    def release(self, version="9.9.9"):
+        names = ["SHA256SUMS"]
+        for which in edition.EDITIONS:
+            names += [updater.appimage_asset(version, which),
+                      updater.tarball_asset(version, which)]
+        return updater.parse_release(release_json("v" + version, assets=names))
+
+    def test_names(self):
+        self.assertEqual(updater.appimage_asset("2.0.0", edition.STANDARD),
+                         "KSysSupervisor-2.0.0-x86_64.AppImage")
+        self.assertEqual(updater.tarball_asset("2.0.0", edition.STANDARD),
+                         "KSysSupervisor-2.0.0.tar.gz")
+        self.assertEqual(updater.appimage_asset("2.0.0", edition.MARKDOWN),
+                         "KSysSupervisor-2.0.0-markdown-x86_64.AppImage")
+        self.assertEqual(updater.tarball_asset("2.0.0", edition.MARKDOWN_ENGINE),
+                         "KSysSupervisor-2.0.0-markdown-engine.tar.gz")
+
+    def test_the_old_names_are_what_1_0_0_asks_for(self):
+        # What updater.py in 1.0.0 builds, written out: never change these.
+        release = self.release()
+        self.assertIn("KSysSupervisor-9.9.9-x86_64.AppImage", release.assets)
+        self.assertIn("KSysSupervisor-9.9.9.tar.gz", release.assets)
+
+    def test_each_edition_picks_its_own(self):
+        release = self.release()
+        for which in edition.EDITIONS:
+            self.assertEqual(release.asset_for(installation.APPIMAGE, which),
+                             updater.appimage_asset("9.9.9", which))
+            self.assertEqual(release.asset_for(installation.USER, which),
+                             updater.tarball_asset("9.9.9", which))
+
+    def test_the_running_edition_is_the_default(self):
+        release = self.release()
+        with mock.patch.object(edition, "EDITION", edition.MARKDOWN):
+            self.assertEqual(release.asset_for(installation.APPIMAGE),
+                             "KSysSupervisor-9.9.9-markdown-x86_64.AppImage")
+        with mock.patch.object(edition, "EDITION", edition.STANDARD):
+            self.assertEqual(release.asset_for(installation.SYSTEM),
+                             "KSysSupervisor-9.9.9.tar.gz")
+
+    def test_a_missing_edition_is_no_download(self):
+        release = updater.parse_release(release_json(assets=(
+            "SHA256SUMS", updater.appimage_asset("9.9.9", edition.STANDARD))))
+        self.assertIsNone(release.asset_for(installation.APPIMAGE,
+                                            edition.MARKDOWN))
+
+    def test_a_renamed_appimage_keeps_its_edition(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = os.path.join(folder, "KSysSupervisor-%s-markdown-x86_64.AppImage"
+                               % APP_VERSION)
+            new = os.path.join(folder, "download")
+            for path in (old, new):
+                with open(path, "w") as handle:
+                    handle.write("x")
+            target = updater.apply_appimage(new, old, "9.9.9")
+            self.assertEqual(os.path.basename(target),
+                             "KSysSupervisor-9.9.9-markdown-x86_64.AppImage")
+
+    def test_the_standard_edition_has_no_viewer(self):
+        self.assertFalse(edition.has_markdown(edition.STANDARD))
+        self.assertTrue(edition.has_markdown(edition.MARKDOWN))
+        self.assertTrue(edition.has_markdown(edition.SOURCE))
+
+    def test_an_unknown_edition_counts_as_source(self):
+        with mock.patch.object(edition, "EDITION", "weird"):
+            self.assertEqual(edition.current(), edition.SOURCE)
+            self.assertEqual(edition.asset_suffix(), "")
+
+
+class LimitsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dest = os.path.join(self.tmp.name, "f")
+        self.url = "https://github.com/%s/releases/download/v1/f" % REPO
+
+    def test_a_short_download_is_refused(self):
+        class Short(FakeResponse):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {"Content-Length": "999"}
+        opener = FakeOpener({self.url: b"abc"})
+        opener.open = lambda request, timeout=None: Short(b"abc")
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.download(self.url, self.dest, opener=opener)
+        self.assertIn("cut short", str(caught.exception))
+
+    def test_a_download_past_its_limit_is_refused(self):
+        opener = FakeOpener({self.url: b"x" * 5000})
+        with self.assertRaises(updater.UpdateError):
+            updater.download(self.url, self.dest, opener=opener, limit=1000)
+
+    def test_a_download_that_trickles_is_given_up(self):
+        ticks = iter(range(0, 10 ** 6, 1000))
+        opener = FakeOpener({self.url: b"x" * 10})
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.download(self.url, self.dest, opener=opener, deadline=500,
+                             clock=lambda: next(ticks))
+        self.assertIn("too long", str(caught.exception))
+
+    def test_only_this_repositorys_release_files_are_assets(self):
+        data = release_json(assets=("SHA256SUMS",))
+        data["assets"] += [
+            {"name": "a", "browser_download_url":
+                "https://github.com/someone/else/releases/download/v9/a"},
+            {"name": "b", "browser_download_url":
+                "https://raw.githubusercontent.com/x/y/main/b"},
+            {"name": "c", "browser_download_url": "http://github.com/%s/releases/"
+                                                  "download/v9/c" % REPO},
+            "not even a dict",
+        ]
+        data["html_url"] = "https://evil.example/page"
+        release = updater.parse_release(data)
+        self.assertEqual(sorted(release.assets), ["SHA256SUMS"])
+        self.assertEqual(release.page_url, "")
+
+    def test_two_updates_at_once_are_refused(self):
+        env = {"XDG_RUNTIME_DIR": self.tmp.name}
+        release = updater.parse_release(release_json(assets=("SHA256SUMS",)))
+        with updater._update_lock(env):
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.perform_update(release, installation.APPIMAGE, env=env)
+        self.assertIn("Another copy", str(caught.exception))
+
+
 class UrlTest(unittest.TestCase):
+    def test_urls_two_parsers_could_read_differently_are_refused(self):
+        for url in ("https://evil.com\\@github.com/x", "https://user@github.com/x",
+                    "https://github.com/x y", "https://github.com/x\n", None, 5):
+            self.assertFalse(updater.url_allowed(url), url)
+
     def test_only_github_over_https(self):
         self.assertTrue(updater.url_allowed("https://api.github.com/repos/a/b"))
         self.assertTrue(updater.url_allowed(
@@ -291,10 +429,10 @@ class ApplyTest(unittest.TestCase):
         new = self.write("download", b"new")
         self.assertEqual(updater.apply_appimage(new, old, "9.9.9"), old)
 
-    def _release_tarball(self):
+    def _release_tarball(self, script="#!/bin/sh\n"):
         path = os.path.join(self.tmp.name, "r.tar.gz")
         make_tarball(path, {"KSysSupervisor-9.9.9": None,
-                            "KSysSupervisor-9.9.9/install.sh": b"#!/bin/sh\n"})
+                            "KSysSupervisor-9.9.9/install.sh": script.encode()})
         return path
 
     def test_a_user_install_reruns_install_sh_without_a_password(self):
@@ -308,8 +446,43 @@ class ApplyTest(unittest.TestCase):
         calls = []
         updater.apply_python(self._release_tarball(), installation.SYSTEM,
                              runner=lambda cmd: calls.append(cmd) or (0, ""))
-        self.assertEqual(calls[0][:2], ["pkexec", "/bin/bash"])
-        self.assertEqual(calls[0][3:], ["--system", "--yes"])
+        # Root is handed the archive and its checksum, never a script from
+        # a folder the user can still write to.
+        self.assertEqual(calls[0][:3], ["pkexec", "/bin/sh", "-c"])
+        self.assertEqual(calls[0][3], updater.ROOT_UPDATE.replace("@WORK@", "/run"))
+        archive, digest = calls[0][5:]
+        self.assertTrue(archive.endswith(".tar.gz"))
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(len(calls[0]), 7)
+
+    def run_root_step(self, archive, digest):
+        """ROOT_UPDATE itself, as this user: a scratch folder for root's,
+        and "/bin/bash install.sh" recorded instead of run as root."""
+        work = tempfile.mkdtemp()
+        self.addCleanup(updater.shutil.rmtree, work, True)
+        script = updater.ROOT_UPDATE.replace("@WORK@", work)
+        done = updater.subprocess.run(
+            ["/bin/sh", "-c", script, "x", archive, digest],
+            stdout=updater.subprocess.PIPE, stderr=updater.subprocess.STDOUT)
+        return done.returncode, done.stdout.decode(), os.listdir(work)
+
+    def test_roots_step_runs_the_verified_install_sh(self):
+        archive = self._release_tarball(script="#!/bin/sh\necho ran with $*\n")
+        code, output, left = self.run_root_step(archive, updater.sha256(archive))
+        self.assertEqual(code, 0, output)
+        self.assertIn("ran with --system --yes", output)
+        self.assertEqual(left, [])                  # root's copy is removed
+
+    def test_roots_step_refuses_an_archive_swapped_after_the_check(self):
+        archive = self._release_tarball(script="#!/bin/sh\necho ran\n")
+        digest = updater.sha256(archive)
+        with open(archive, "ab") as handle:
+            handle.write(b"changed while the password prompt was open")
+        code, output, left = self.run_root_step(archive, digest)
+        self.assertEqual(code, 3)
+        self.assertNotIn("ran with", output)
+        self.assertIn("changed before it could be installed", output)
+        self.assertEqual(left, [])
 
     def test_a_dismissed_password_prompt_is_reported(self):
         with self.assertRaises(updater.UpdateError) as caught:

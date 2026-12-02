@@ -217,7 +217,12 @@ def _run(percent, vram_bytes, stop, state, mode=FALLBACK_MODE):
                                 QOpenGLVertexArrayObject)
     from PyQt6.QtWidgets import QApplication
 
+    from .stress import tie_to_parent
+
     _mark_as_oom_victim()
+    # Graphics memory goes back only when this process is gone, so it must
+    # not outlive an application that was killed.
+    orphaned = tie_to_parent()
 
     # A GUI application object, not QCoreApplication: creating a context needs
     # the platform plugin. Deliberately *not* forced to the "offscreen"
@@ -333,7 +338,7 @@ def _run(percent, vram_bytes, stop, state, mode=FALLBACK_MODE):
 
     turn = 0
     try:
-        while not stop.is_set():
+        while not stop.is_set() and not orphaned():
             if duty <= 0:
                 time.sleep(SLICE_SECONDS)
                 continue

@@ -290,6 +290,13 @@ def fat_layout(folders):
 #: link then counts for the few layouts that round puts in front.
 SAMPLE = 48
 SHORTLIST = 8
+#: How many of those links layouts are worked out from. Each one proposes a
+#: layout for every folder found, and the others are asked whether they
+#: agree; the right layout is missed only if none of these leads to a folder
+#: that was found.
+SEEDS = 8
+#: Proposals kept at hand while the vote runs, before the weakest go.
+KEPT = 4096
 
 
 def exfat_layout(folders, hint=None):
@@ -302,15 +309,8 @@ def exfat_layout(folders, hint=None):
                     for entry in entries
                     if entry["is_dir"] and entry["cluster"] >= 2})
     links = sorted({cluster for _where, cluster in pairs})
-    votes = collections.Counter()
     step = max(1, len(links) // SAMPLE)
-    for cluster in links[::step]:
-        for size in CLUSTERS:
-            for where in places:
-                base = where - (cluster - 2) * size
-                if base >= 0:
-                    votes[(size, base)] += 1
-    shortlist = [layout for layout, _n in votes.most_common(SHORTLIST)]
+    shortlist = _vote_layouts(links[::step], places, found)
     if hint is not None and hint not in shortlist:
         shortlist.append(hint)
 
@@ -331,6 +331,47 @@ def exfat_layout(folders, hint=None):
     if landing(best) < 2 and best != hint:
         return hint
     return best
+
+
+def _vote_layouts(sample, places, found):
+    """The layouts most of the sampled links agree on, best first.
+
+    A link and a folder found make a proposal: the layout that would put
+    that link's folder there. Its votes are the sampled links that land on
+    a folder found under it. Counted proposal by proposal against the set
+    of places, never by writing every proposal of every link down first:
+    that list has links x cluster sizes x folders entries, and a drive
+    with a hundred thousand folders ran the computer out of memory on it.
+    Only the best few proposals are kept while the vote runs.
+    """
+    seeds = sample[::max(1, len(sample) // SEEDS)]
+    kept = {}
+    floor = 1
+
+    def prune():
+        best = sorted(kept.items(), key=lambda item: -item[1])[:SHORTLIST]
+        kept.clear()
+        kept.update(best)
+        return min(kept.values())
+
+    for size in CLUSTERS:
+        offsets = [(cluster - 2) * size for cluster in sample]
+        for seed in seeds:
+            back = (seed - 2) * size
+            for where in places:
+                base = where - back
+                if base < 0 or (size, base) in kept:
+                    continue
+                votes = 0
+                for offset in offsets:
+                    if base + offset in found:
+                        votes += 1
+                if votes >= floor:
+                    kept[(size, base)] = votes
+                    if len(kept) > KEPT:
+                        floor = prune()
+    return [layout for layout, _n in
+            sorted(kept.items(), key=lambda item: -item[1])[:SHORTLIST]]
 
 
 # ---- putting the tree together ---------------------------------------------------

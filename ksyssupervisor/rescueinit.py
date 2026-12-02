@@ -17,6 +17,7 @@ import ctypes
 import ctypes.util
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -47,6 +48,10 @@ MODULES = ("vfat", "nls_cp437", "nls_iso8859-1", "nls_utf8", "loop",
            "simpledrm", "efivarfs")
 
 PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+#: What the boot loader hands over as kss.stick: the stick's FAT ID
+#: ("1A2B-3C4D"), or a UUID.
+STICK_ID = re.compile(r"^[0-9A-Fa-f]+(-[0-9A-Fa-f]+)*$")
 
 #: reboot(2) commands.
 RB_AUTOBOOT = 0x01234567
@@ -180,6 +185,12 @@ def find_stick(uuid, wait=30.0):
     devices can take a while to show up."""
     if not uuid:
         return None
+    # A filesystem's ID is hexadecimal digits and dashes. Anything else on
+    # the boot line is not one, and is not followed to whatever device a
+    # path made of it would lead to.
+    if not STICK_ID.match(uuid):
+        log("kss.stick=%s is not a filesystem ID" % uuid[:64])
+        return None
     link = "/dev/disk/by-uuid/%s" % uuid
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
@@ -283,12 +294,15 @@ class Children:
         self.shell_tty = tty
         path = "/dev/" + tty
         try:
-            self.shell = subprocess.Popen(
-                ["setsid", "--ctty", "bash", "-l"],
-                stdin=open(path, "rb"), stdout=open(path, "wb"),
-                stderr=subprocess.STDOUT, env={
-                    "PATH": PATH, "HOME": "/root", "TERM": "linux",
-                    "PS1": "kss# "}).pid
+            # Closed here once the shell has them: the shell is started
+            # again whenever it ends, and process 1 never ends.
+            with open(path, "rb") as source, open(path, "wb") as sink:
+                self.shell = subprocess.Popen(
+                    ["setsid", "--ctty", "bash", "-l"],
+                    stdin=source, stdout=sink,
+                    stderr=subprocess.STDOUT, env={
+                        "PATH": PATH, "HOME": "/root", "TERM": "linux",
+                        "PS1": "kss# "}).pid
         except OSError as exc:
             log("no shell on %s: %s" % (tty, exc))
             self.shell = None

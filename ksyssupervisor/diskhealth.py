@@ -518,6 +518,16 @@ def age_text(updated, now=None):
 RANK = {UNKNOWN: 0, GOOD: 0, CAUTION: 1, BAD: 2}
 
 
+def _rank_kept(value):
+    """A remembered verdict as a number; 0 for anything else the file may
+    hold. A damaged file must not stop the watch: it would then say nothing
+    about any drive again."""
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and 0 <= value <= max(RANK.values()):
+        return value
+    return 0
+
+
 def state_path():
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
         "~/.local/state")
@@ -531,9 +541,11 @@ def desktop_notify(title, text, critical=False):
         return
     try:
         subprocess.run(
+            # "--": the text starts with the drive's own name for itself,
+            # and one starting with a dash would be read as an option.
             ["notify-send", "--app-name", APP_NAME, "--icon",
              "drive-harddisk", "--urgency",
-             "critical" if critical else "normal", title, text],
+             "critical" if critical else "normal", "--", title, text],
             timeout=30, check=False, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -625,7 +637,7 @@ class HealthWatch:
             rank = RANK.get(health.status, 0)
             if health.status == UNKNOWN and key in before:
                 continue                 # no data this time: keep what was
-            if rank > int(before.get(key, 0)):
+            if rank > _rank_kept(before.get(key)):
                 reason = health.reasons[0] if health.reasons else ""
                 self._notify(
                     "Drive health: %s" % health.title,

@@ -11,6 +11,7 @@ Standard library only, and no Qt.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -99,14 +100,57 @@ def protocol_version(path):
     return int(match.group(1)) if match else None
 
 
-#: Run as root, once per helper. Installed with the mode a helper needs and no
-#: more: root-owned and not writable by anyone else.
-_INSTALL_LINES = """\
-install -Dm755 -o root -g root '%(helper_src)s' '%(helper_dst)s'
-sed 's|@HELPER_PATH@|%(helper_dst)s|' '%(policy_src)s' > '%(policy_dst)s'
-chown root:root '%(policy_dst)s'
-chmod 644 '%(policy_dst)s'
+#: Where root keeps its own copies while it checks them. /run is root's.
+ROOT_WORK = "/run"
+
+#: What root runs to install files prepared by the user: the whole script is
+#: on pkexec's command line, so there is no script file to tamper with, and
+#: its arguments are (source, sha256, destination, mode) for each file.
+#:
+#: The files were staged by the user, in a folder the user owns, and the
+#: password prompt can stay open for minutes. So root first takes its own
+#: copy of every file into a folder only root can write, checks each copy
+#: against the checksum made before the prompt, and installs from the
+#: copies - all of them or none. A file swapped meanwhile is refused.
+ROOT_INSTALL = """\
+set -eu
+umask 022
+work=$(mktemp -d @WORK@/ksyssupervisor-install.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+i=0
+for arg in "$@"; do
+    i=$((i + 1))
+    case $((i % 4)) in
+        1) src=$arg ;;
+        2) n=$(((i + 2) / 4))
+           cp -- "$src" "$work/$n"
+           echo "$arg  $work/$n" | sha256sum -c --status - || {
+               echo "A file changed after it was prepared. Nothing was installed." >&2
+               exit 3
+           } ;;
+    esac
+done
+i=0
+for arg in "$@"; do
+    i=$((i + 1))
+    case $((i % 4)) in
+        3) dst=$arg ;;
+        0) install -D -o root -g root -m "$arg" -- "$work/$((i / 4))" "$dst" ;;
+    esac
+done
 """
+
+
+def root_install_command(files, work=ROOT_WORK):
+    """The pkexec command that installs `files`, each a (source,
+    destination, mode) triple; the checksums are taken here, now."""
+    command = ["pkexec", "/bin/sh", "-c", ROOT_INSTALL.replace("@WORK@", work),
+               "ksyssupervisor-install"]
+    for source, destination, mode in files:
+        with open(source, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        command += [source, digest, destination, mode]
+    return command
 
 
 def run_pkexec(command):
@@ -134,36 +178,30 @@ def install(specs=ALL, runner=None):
     with tempfile.TemporaryDirectory(prefix="ksyssupervisor-helper-") as stage:
         # World-readable: root reads these back out of the staging directory.
         os.chmod(stage, 0o755)
-        lines = ["set -e\n"]
-        count = 0
+        files = []
         for spec in specs:
             helper, policy = spec.bundled()
             if helper is None:
                 continue
-            suffix = "" if count == 0 else "-%s" % spec.key
+            suffix = "" if not files else "-%s" % spec.key
             staged_helper = os.path.join(stage, "helper" + suffix)
             staged_policy = os.path.join(stage, "policy" + suffix)
             shutil.copyfile(helper, staged_helper)
-            shutil.copyfile(policy, staged_policy)
+            # The policy names the helper it authorises; written in here, so
+            # that what root installs is exactly what was checksummed.
+            with open(policy, encoding="utf-8") as handle:
+                text = handle.read().replace("@HELPER_PATH@", spec.install_path)
+            with open(staged_policy, "w", encoding="utf-8") as handle:
+                handle.write(text)
             os.chmod(staged_helper, 0o755)
             os.chmod(staged_policy, 0o644)
-            lines.append(_INSTALL_LINES % {
-                "helper_src": staged_helper,
-                "policy_src": staged_policy,
-                "helper_dst": spec.install_path,
-                "policy_dst": spec.policy_install_path,
-            })
-            count += 1
-        if count == 0:
+            files.append((staged_helper, spec.install_path, "755"))
+            files.append((staged_policy, spec.policy_install_path, "644"))
+        if not files:
             return 1, "This copy ships no helper to install."
 
-        script = os.path.join(stage, "install.sh")
-        with open(script, "w", encoding="utf-8") as handle:
-            handle.write("".join(lines))
-        os.chmod(script, 0o755)
-
         run = runner or run_pkexec
-        return run(["pkexec", "/bin/sh", script])
+        return run(root_install_command(files))
 
 
 def differs(installed, bundled):

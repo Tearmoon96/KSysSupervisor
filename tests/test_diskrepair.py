@@ -121,6 +121,114 @@ class ZipTest(RepairCase):
         self.assertIn("No whole part", said)
         self.assertEqual(os.listdir(self.dir), ["empty.xlsx"])
 
+    def test_a_repaired_copy_never_takes_the_place_of_a_file(self):
+        """The folder may hold an earlier repair, or a recovered file that
+        is itself called "... (repaired)". Neither is written over."""
+        path = self.archive()
+        self.cut_index(path)
+        there = self.write("report (repaired).docx", b"someone's own file")
+        new, _said = diskrepair.repair(path)
+        self.assertEqual(new, self.path("report (repaired) (2).docx"))
+        self.assertEqual(self.contents(new), self.PARTS)
+        again, _said = diskrepair.repair(path)
+        self.assertEqual(again, self.path("report (repaired) (3).docx"))
+        with open(there, "rb") as handle:
+            self.assertEqual(handle.read(), b"someone's own file")
+
+    def test_a_repair_that_fails_takes_nothing_else_away(self):
+        there = self.write("empty (repaired).xlsx", b"an earlier repair")
+        path = self.write("empty.xlsx", b"PK\x03\x04" + os.urandom(500))
+        new, _said = diskrepair.repair(path)
+        self.assertEqual(new, "")
+        self.assertEqual(sorted(os.listdir(self.dir)),
+                         ["empty (repaired).xlsx", "empty.xlsx"])
+        with open(there, "rb") as handle:
+            self.assertEqual(handle.read(), b"an earlier repair")
+
+    def test_a_repaired_copy_is_not_written_through_a_link(self):
+        path = self.archive()
+        self.cut_index(path)
+        elsewhere = self.write("elsewhere.txt", b"not to be touched")
+        for target in (self.path("report (repaired).docx"),):
+            os.symlink(elsewhere, target)
+        new, _said = diskrepair.repair(path)
+        self.assertEqual(new, self.path("report (repaired) (2).docx"))
+        with open(elsewhere, "rb") as handle:
+            self.assertEqual(handle.read(), b"not to be touched")
+        # Even one that turns up at the very name chosen is not followed.
+        with self.assertRaises(OSError):
+            diskrepair._new_file(self.path("report (repaired).docx"))
+
+    def test_free_names(self):
+        self.assertEqual(diskrepair.free_name(self.path("a.pdf")),
+                         self.path("a.pdf"))
+        self.write("a.pdf", b"x")
+        self.write("a (2).pdf", b"x")
+        self.assertEqual(diskrepair.free_name(self.path("a.pdf")),
+                         self.path("a (3).pdf"))
+        self.write("plain", b"x")
+        self.assertEqual(diskrepair.free_name(self.path("plain")),
+                         self.path("plain (2)"))
+
+    def test_marks_that_are_gone_are_looked_for_once(self):
+        """An archive that lost its end has none of the end's marks. They
+        were searched for again from every part, to the end of the file
+        each time: a large archive of many parts never finished."""
+        searches = []
+
+        class Data(bytes):
+            def find(self, mark, start=0, *rest):
+                if mark != diskrepair.LOCAL:
+                    searches.append(mark)
+                return bytes.find(self, mark, start, *rest)
+
+        buffer = io.BytesIO()
+        parts = {"part%03d.txt" % n: b"text %d " % n * 20 for n in range(60)}
+
+        class Unseekable(io.RawIOBase):
+            def writable(self):
+                return True
+
+            def write(self, data):
+                return buffer.write(data)
+
+        with zipfile.ZipFile(Unseekable(), "w", zipfile.ZIP_DEFLATED) as out:
+            for name, content in parts.items():
+                out.writestr(name, content)
+        whole = buffer.getvalue()
+        data = Data(whole[:whole.find(b"PK\x01\x02")])
+        found = dict(diskrepair.zip_parts(data))
+        self.assertEqual(found, parts)
+        # The two marks of the end are not there: one search each, however
+        # many parts. (The mark after each part is found each time.)
+        for mark in (b"PK\x01\x02", b"PK\x05\x06"):
+            self.assertEqual(searches.count(mark), 1, mark)
+
+    def test_the_place_of_a_mark_is_remembered_only_while_it_holds(self):
+        data = b"....PK\x07\x08....PK\x07\x08...."
+        known = {}
+        self.assertEqual(diskrepair._next_mark(data, 0, known), 4)
+        self.assertEqual(diskrepair._next_mark(data, 4, known), 4)
+        self.assertEqual(diskrepair._next_mark(data, 5, known), 12)
+        self.assertEqual(diskrepair._next_mark(data, 2, known), 4)
+        self.assertEqual(diskrepair._next_mark(data, 13, known), len(data))
+        self.assertEqual(diskrepair._next_mark(data, 1), 4)
+
+    def test_an_archive_made_to_unpack_without_end_is_cut_off(self):
+        from unittest import mock
+        path = self.archive()
+        self.cut_index(path)
+        with mock.patch.object(diskrepair, "MOST_PARTS", 2):
+            new, said = diskrepair.repair(path)
+        self.assertEqual(len(self.contents(new)), 2)
+        self.assertIn("2 of its 3 parts", said)
+        os.unlink(new)
+        with mock.patch.object(diskrepair, "BIGGEST_WHOLE", 31000):
+            new, said = diskrepair.repair(path)
+        # The first two fit in that; the third would not.
+        self.assertEqual(sorted(self.contents(new)),
+                         ["[Content_Types].xml", "word/document.xml"])
+
     def test_the_original_is_never_changed(self):
         path = self.archive()
         self.cut_index(path)
@@ -193,6 +301,23 @@ class PictureTest(RepairCase):
         path = self.write("gone.jpg", os.urandom(4000).replace(
             b"\xff\xd8\xff", b"abc"))
         self.assertEqual(diskrepair.repair(path)[0], "")
+
+
+class LargePictureTest(RepairCase):
+    def test_a_png_is_copied_across_in_pieces(self):
+        from unittest import mock
+        path = self.path("wide.png")
+        png(path, side=96)
+        with open(path, "rb") as handle:
+            whole = handle.read()
+        with open(path, "wb") as handle:
+            handle.write(whole[:-6])             # cut inside its end
+        with mock.patch.object(diskrepair, "PIECE", 64):
+            new, _said = diskrepair.repair(path)
+        self.assertEqual(diskrecover.inspect_file(new)[0],
+                         diskrecover.INTACT)
+        with open(new, "rb") as handle:
+            self.assertEqual(handle.read(), whole)
 
 
 class PdfTest(RepairCase):

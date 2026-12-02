@@ -260,7 +260,9 @@ class SessionTest(TempCase):
         again, back = diskrecover.load_search(path)
         self.assertEqual(again["what"], record["what"])
         self.assertEqual([e.path for e in back], [e.path for e in entries])
-        self.assertTrue(back[0].chosen)
+        # What to recover is ticked by whoever looks at the list, never by
+        # the file.
+        self.assertFalse(any(e.chosen for e in back))
         self.assertEqual(back[-1].file, entries[-1].file)
 
         # Moved, with its work folder, to another place or computer.
@@ -271,6 +273,216 @@ class SessionTest(TempCase):
         again, back = diskrecover.load_search(path, work=moved)
         self.assertEqual(diskrecover.missing_found(back), 0)
         self.assertEqual(again["work"], moved)
+
+    # ---- a search file from somewhere else --------------------------------
+
+    def search_file(self, entries, **record):
+        """A search file written by hand, as anyone can write one."""
+        import gzip
+        data = {"format": diskrecover.SEARCH_FORMAT,
+                "version": diskrecover.SEARCH_VERSION,
+                "what": "a stick", "device": "/dev/sde1", "entries": entries}
+        data.update(record)
+        path = os.path.join(self.dir, "handed over.kssearch")
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        return path
+
+    def private_file(self):
+        folder = os.path.join(self.dir, "home", ".ssh")
+        os.makedirs(folder)
+        path = os.path.join(folder, "id_ed25519")
+        with open(path, "w") as handle:
+            handle.write("a key")
+        return path
+
+    def test_a_search_file_cannot_name_files_of_its_own_choosing(self):
+        """Files a search names are moved into the recovery folder, read
+        and shown. A file handed over from elsewhere named a private key as
+        "found", ticked, and Recover took it out of its folder."""
+        private = self.private_file()
+        work = self.found_folder(["f0001.png"])
+        inside = os.path.join(work, "found", "part.1", "f0001.png")
+        path = self.search_file([
+            {"path": "Found by content/Other/key.txt", "source": "found",
+             "file": private, "chosen": True, "size": 5,
+             "status": "intact", "detail": "All good."},
+            {"path": "Found by content/Other/up.txt", "source": "found",
+             "file": "@work/../../home/.ssh/id_ed25519", "chosen": True},
+            {"path": "Found by content/Pictures/f0001.png",
+             "source": "found", "file": "@work/found/part.1/f0001.png",
+             "chosen": True}], work=work)
+        _record, entries = diskrecover.load_search(path)
+        self.assertEqual([e.file for e in entries], ["", "", inside])
+        self.assertFalse(any(e.chosen for e in entries))
+        # Listed, as not recovered - and said nothing about.
+        self.assertEqual((entries[0].status, entries[0].detail),
+                         (diskrecover.UNKNOWN, ""))
+        target = diskrecover.recovery_folder(self.dir)
+        for entry in entries:
+            entry.chosen = True
+        self.assertEqual(diskrecover.move_found(entries, target), 1)
+        self.assertTrue(os.path.isfile(private))
+
+    def test_the_folders_a_search_file_names_have_to_be_a_searchs_own(self):
+        private = self.private_file()
+        entry = {"path": "Found by content/Other/key.txt", "source": "found",
+                 "file": private}
+        home = os.path.dirname(private)
+        # Neither a work folder without its mark, nor a "recovered into"
+        # folder that is not named as those are.
+        for record in ({"work": home}, {"recovered": [home]},
+                       {"work": os.path.dirname(home),
+                        "recovered": [os.path.dirname(home)]}):
+            _record, entries = diskrecover.load_search(
+                self.search_file([entry], **record))
+            self.assertEqual(entries[0].file, "", record)
+        # A link out of a real work folder leads nowhere either.
+        work = self.found_folder([])
+        os.symlink(home, os.path.join(work, "found", "out"))
+        _record, entries = diskrecover.load_search(self.search_file(
+            [dict(entry, file="@work/found/out/id_ed25519")], work=work))
+        self.assertEqual(entries[0].file, "")
+        # Files that were recovered are where the search says, in a folder
+        # made for them.
+        target = diskrecover.recovery_folder(self.dir)
+        got = os.path.join(target, "Photos", "cat.png")
+        os.makedirs(os.path.dirname(got))
+        png(got)
+        _record, entries = diskrecover.load_search(self.search_file(
+            [{"path": "Photos/cat.png", "source": "deleted",
+              "device": "/dev/sde1", "inode": "9", "file": got,
+              "status": "intact", "detail": "Every part checks out."}],
+            recovered=[target]))
+        self.assertEqual((entries[0].file, entries[0].status),
+                         (got, diskrecover.INTACT))
+
+    def test_what_a_search_file_holds_is_checked(self):
+        good = {"path": "a/b.txt", "source": "deleted", "size": 3,
+                "device": "/dev/sde1", "inode": "5"}
+        bad = [
+            "not an entry", 7, None,
+            dict(good, size="3"), dict(good, size=-1), dict(good, size=True),
+            dict(good, mtime="yesterday"), dict(good, path=""),
+            dict(good, path=["a"]), dict(good, path="a\0b"),
+            dict(good, source="elsewhere"), dict(good, device=5),
+            dict(good, inode=None), dict(good, file=3),
+            dict(good, extents="all"), dict(good, extents=[[1]]),
+            dict(good, extents=[[-5, 10]]), dict(good, extents=[[0, 0]]),
+            dict(good, extents=[["0", 10]]), dict(good, inline="zz"),
+        ]
+        kept = dict(good, path="kept.txt", source="lost",
+                    extents=[[4096, 10], [None, 5]], inline="",
+                    status="nonsense", reallocated="yes", unknown="field")
+        _record, entries = diskrecover.load_search(
+            self.search_file(bad + [good, kept]))
+        self.assertEqual([e.path for e in entries], ["a/b.txt", "kept.txt"])
+        self.assertEqual(entries[1].extents, [[4096, 10], [None, 5]])
+        self.assertEqual(entries[1].status, diskrecover.UNKNOWN)
+        self.assertFalse(entries[1].reallocated)
+
+    def test_a_search_file_that_is_not_laid_out_as_one_is_refused(self):
+        for record in ({"entries": {"path": "x"}}, {"entries": "x"},
+                       {"work": 5}, {"recovered": "/home"},
+                       {"recovered": [5]}, {"drive": "sda"},
+                       {"scans": "quick"}):
+            data = dict({"entries": []}, **record)
+            entries = data.pop("entries")
+            with self.assertRaises(ValueError, msg=record):
+                diskrecover.load_search(self.search_file(entries, **data))
+
+    # ---- on the recovery stick -----------------------------------------------
+
+    def on_the_stick(self, mounted):
+        """As on the recovery stick, with its own mount point in a
+        temporary folder - there or not."""
+        stick_mount = os.path.join(self.dir, "stick")
+        if mounted:
+            os.makedirs(stick_mount)
+        for target, name, value in (
+                (diskrecover.udisks, "on_stick", lambda: True),
+                (diskrecover, "STICK_SEARCHES", os.path.join(
+                    stick_mount, "KSysSupervisor", "searches")),
+                (diskrecover, "stick_place",
+                 lambda ismount=None: diskrecover.STICK_SEARCHES
+                 if os.path.isdir(stick_mount) else None)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return stick_mount
+
+    def test_on_the_stick_searches_are_kept_on_the_stick(self):
+        """The stick's system runs from memory: a search kept in its home
+        folder was gone at the next start, with nothing said."""
+        stick_mount = self.on_the_stick(mounted=True)
+        record = diskrecover.new_search(self.disk)
+        place = diskrecover.autosave_place(record, self.disk)
+        self.assertTrue(place.startswith(os.path.join(
+            stick_mount, "KSysSupervisor", "searches") + "/"), place)
+        self.assertEqual(os.path.dirname(place),
+                         diskrecover.searches_folder())
+
+    def test_on_the_stick_without_the_stick_it_says_so(self):
+        self.on_the_stick(mounted=False)
+        record = diskrecover.new_search(self.disk)
+        self.assertIsNone(diskrecover.autosave_place(record, self.disk))
+        self.assertIn("forgets", diskrecover.unkept_reason())
+        # The file dialogs still have somewhere to start.
+        self.assertTrue(os.path.isabs(diskrecover.searches_folder()))
+
+    def test_the_sticks_place_is_the_mounted_stick(self):
+        self.assertEqual(diskrecover.stick_place(lambda path: True),
+                         "/run/kss/stick/KSysSupervisor/searches")
+        self.assertIsNone(diskrecover.stick_place(lambda path: False))
+        self.assertIn("drive searched", diskrecover.unkept_reason())
+
+    def test_a_drive_under_a_new_name_takes_its_partitions_along(self):
+        from ksyssupervisor.diskrecoverui import _renamed
+        self.assertEqual(_renamed("/dev/sdb", "sdb", "sdd"), "/dev/sdd")
+        self.assertEqual(_renamed("/dev/sdb2", "sdb", "sdd"), "/dev/sdd2")
+        self.assertEqual(_renamed("/dev/sdb2", "sdb", "nvme0n1"),
+                         "/dev/nvme0n1p2")
+        self.assertEqual(_renamed("/dev/nvme0n1p3", "nvme0n1", "sdc"),
+                         "/dev/sdc3")
+        # Another drive, whose name only starts the same.
+        self.assertEqual(_renamed("/dev/sdbc1", "sdb", "sdd"), "/dev/sdbc1")
+        self.assertEqual(_renamed("/dev/sdc1", "sdb", "sdd"), "/dev/sdc1")
+
+    def test_a_png_part_that_claims_the_whole_file_is_read_in_pieces(self):
+        path = os.path.join(self.dir, "big.png")
+        png(path, side=64)
+        with open(path, "rb") as handle:
+            whole = handle.read()
+        self.assertEqual(diskrecover.inspect_file(path)[0],
+                         diskrecover.INTACT)
+        # Its first part now says it goes on for 2 GB.
+        with open(path, "wb") as handle:
+            handle.write(whole[:8] + struct.pack(">I", 2 ** 31) + whole[12:])
+        real = open
+        most = []
+
+        class Watched:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def read(self, size=-1):
+                most.append(size)
+                return self.handle.read(size)
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                self.handle.close()
+
+        with mock.patch.object(diskrecover, "open", lambda *a, **k: Watched(
+                real(*a, **k)), create=True):
+            status, _said = diskrecover.inspect_file(path)
+        self.assertEqual(status, diskrecover.DAMAGED)
+        self.assertLessEqual(max(most), 1024 * 1024)
 
     def test_a_file_that_is_not_a_search_is_refused(self):
         other = os.path.join(self.dir, "x.kssearch")
@@ -1258,6 +1470,91 @@ class ResultsTest(DiskWindowCase):
         self.assertTrue(os.path.exists(os.path.join(
             self.dir, "cut (repaired).jpg")))
 
+    def test_repairing_is_done_off_the_thread_that_paints(self):
+        """A PDF tool is given ten minutes a file, and an archive can be
+        made to unpack without end. Run on the painting thread, a repair
+        froze every window of the application for as long as it took."""
+        import threading
+        from ksyssupervisor import diskrepair
+        results = self.results()
+        self.find(results, "Docs").setCheckState(0, Qt.CheckState.Checked)
+        seen = {}
+
+        def repair_all(entries, progress=None):
+            seen["thread"] = threading.get_ident()
+            seen["held"] = results._held
+            return []
+
+        results.tell = lambda text: None
+        with mock.patch.object(diskrepair, "repair_all", repair_all):
+            results.repair()
+        self.assertNotEqual(seen["thread"], threading.get_ident())
+        self.assertTrue(seen["held"])
+        self.assertFalse(results._held)
+
+    def test_nothing_else_starts_on_the_files_while_they_are_worked_on(self):
+        results = self.results()
+        self.find(results, "Docs").setCheckState(0, Qt.CheckState.Checked)
+        self.assertTrue(results.go.isEnabled())
+        results.hold(True)
+        self.assertFalse(results.go.isEnabled())
+        self.assertFalse(results.deep_button.isEnabled())
+        self.assertFalse(results.repair_button.isEnabled())
+        results.recover()
+        results.deeper()
+        results.repair()
+        self.assertEqual(self.asked, [])
+        results.hold(False)
+        self.assertTrue(results.go.isEnabled())
+        results.recover()
+        self.assertEqual(self.asked, [results])
+
+    def test_a_repair_that_fails_outright_is_said_not_raised(self):
+        from ksyssupervisor import diskrepair
+        results = self.results()
+        said = []
+        results.tell = said.append
+        with mock.patch.object(diskrepair, "repair_all",
+                               side_effect=RuntimeError("no room")):
+            results.repair()
+        self.assertIn("no room", said[0])
+        self.assertFalse(results._held)
+
+    def test_a_file_is_judged_off_the_thread_that_paints(self):
+        import threading
+        seen = []
+        real = diskrecover.inspect_file
+
+        def inspect_file(path):
+            seen.append(threading.get_ident())
+            return real(path)
+
+        results = self.results()
+        item = self.find(results, "Found by content", "Pictures", "f1.png")
+        with mock.patch.object(diskrecover, "inspect_file", inspect_file):
+            results.tree.setCurrentItem(item)
+        self.assertEqual(len(seen), 1)
+        self.assertNotEqual(seen[0], threading.get_ident())
+        self.assertEqual(item.text(3), "Intact")
+
+    def test_a_row_left_while_it_was_judged_is_not_shown_over_the_next(self):
+        """The window stays live while a file is read through, so another
+        row can be chosen meanwhile; what is shown is that one."""
+        results = self.results()
+        item = self.find(results, "Found by content", "Pictures", "f1.png")
+        other = self.find(results, "Photos", "cat.png")
+
+        def work(call):
+            # As if the user had clicked elsewhere while it ran.
+            results.tree.setCurrentItem(other)
+            return call(), None
+
+        results._work = work
+        results.tree.setCurrentItem(item)
+        self.assertEqual(results.picture.text(), "Recover it to see it")
+        self.assertIn("cat.png", results.about.text())
+        self.assertEqual(self.entries[-1].status, diskrecover.INTACT)
+
     def test_its_buttons_hand_the_window_to_whoever_does_the_work(self):
         results = self.results()
         self.find(results, "Docs").setCheckState(0, Qt.CheckState.Checked)
@@ -1321,6 +1618,38 @@ class RecoverFlowTest(DiskWindowCase):
         window.show_dialog = drive
         self.answers = [True]
         window.recover_action.trigger()
+
+    def test_a_search_that_is_not_kept_says_why(self):
+        window = self.window()
+        record = {"what": "a stick", "scans": ["quick"]}
+        window.show_search(record, [], None)
+        self.assertIn("on the drive searched", window.status.text())
+        with mock.patch.object(diskrecover.udisks, "on_stick",
+                               lambda: True), \
+                mock.patch.object(diskrecover, "stick_place",
+                                  lambda ismount=None: None):
+            window.show_search(record, [], None)
+        self.assertIn("is not mounted", window.status.text())
+        self.assertIn("Save Search", window.status.text())
+
+    def test_recovered_files_are_judged_with_the_results_held(self):
+        window = self.window()
+        seen = []
+        real = diskrecover.inspect_all
+
+        def inspect_all(entries, progress=None):
+            seen.append(window._results._held)
+            return real(entries, progress)
+
+        window.select_device("sde1")
+        self.quick(window)
+        results = window._results
+        results.entries[0].chosen = True
+        window.pick_folder = lambda start, title="": self.dir
+        with mock.patch.object(diskrecover, "inspect_all", inspect_all):
+            window._recover_ticked(results)
+        self.assertEqual(seen, [True])
+        self.assertFalse(results._held)
 
     def test_a_quick_scan_opens_its_results_and_keeps_the_search(self):
         window = self.window()

@@ -827,7 +827,7 @@ def _render(data):
 
 
 def _stream_tool(argv, on_line, should_stop, timeout=None, cwd=None,
-                 env=None, stdout=None, on_partial=None):
+                 env=None, stdout=None, on_partial=None, pass_fds=()):
     """Run a tool that takes a while, handing over its output as it comes.
 
     Returns (exit status, whether it was stopped). Output is split at
@@ -842,11 +842,13 @@ def _stream_tool(argv, on_line, should_stop, timeout=None, cwd=None,
     """
     # `stdout`, when given, is a file the tool's output goes straight into;
     # what is followed is then what it says on its error stream.
+    # `pass_fds`: files opened here that the tool reaches as /dev/fd/N.
     proc = subprocess.Popen(
         argv, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if stdout is None else stdout,
         stderr=subprocess.STDOUT if stdout is None else subprocess.PIPE,
-        env=env or TOOL_ENV, cwd=cwd, start_new_session=True)
+        env=env or TOOL_ENV, cwd=cwd, start_new_session=True,
+        pass_fds=tuple(pass_fds))
     pipe = proc.stdout if stdout is None else proc.stderr
     fd = pipe.fileno()
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -955,6 +957,16 @@ def invoking_user():
             except KeyError:
                 return None
     return None
+
+
+def user_groups(owner):
+    """The groups the user who asked belongs to: their own, and the ones
+    they are a member of. Their own alone when the name cannot be found."""
+    uid, gid = owner
+    try:
+        return os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+    except (KeyError, OSError):
+        return [gid]
 
 
 # ---- the helper ----------------------------------------------------------------
@@ -3451,6 +3463,11 @@ class Helper:
         if owner is None or os.geteuid() != 0:
             yield
             return
+        # The user's own groups as well, not root's: with root's left in
+        # place, a file only root's group may write would still open here,
+        # and "the user may write this" would not be what was checked.
+        saved = os.getgroups()
+        os.setgroups(user_groups(owner))
         os.setegid(owner[1])
         os.seteuid(owner[0])
         try:
@@ -3458,6 +3475,7 @@ class Helper:
         finally:
             os.seteuid(0)
             os.setegid(0)
+            os.setgroups(saved)
 
     @staticmethod
     def image_path(request):
@@ -5131,12 +5149,44 @@ class Helper:
     # ---- a failing drive, and images opened as drives ------------------------------
 
     @staticmethod
-    def _map_totals(path):
-        """(bytes rescued, bytes not read) from a ddrescue map file."""
+    def open_own(path, create):
+        """A file of the user's, open for reading and writing. Called as
+        the user (see as_user), so it opens only if they may write it.
+
+        With `create`, a new file that was not there; without, one that
+        was. Never through a link, and only an ordinary file: not a device,
+        a pipe or a folder.
+        """
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        if create:
+            flags |= os.O_CREAT | os.O_EXCL
+        try:
+            handle = os.open(path, flags, 0o644)
+        except FileExistsError:
+            raise Refusal("%s already exists." % path)
+        except FileNotFoundError:
+            raise Refusal("There is no unfinished image at %s to carry on "
+                          "with." % (path[:-4] if path.endswith(".map")
+                                     else path))
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise Refusal("%s is a link. Choose the file itself." % path)
+            raise Refusal("Cannot open %s: %s" % (path, exc.strerror or exc))
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            os.close(handle)
+            raise Refusal("%s is not an ordinary file." % path)
+        return handle
+
+    @staticmethod
+    def _map_totals(handle):
+        """(bytes rescued, bytes not read) from a ddrescue map file, read
+        from the open file `handle`."""
         rescued = missing = 0
         try:
-            with open(path) as handle:
-                rows = [line.split() for line in handle
+            os.lseek(handle, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(handle), encoding="utf-8",
+                           errors="replace") as stream:
+                rows = [line.split() for line in stream
                         if line.strip() and not line.startswith("#")]
         except OSError:
             return 0, 0
@@ -5171,33 +5221,57 @@ class Helper:
         if mounted:
             self.need("umount")
         mapfile = path + ".map"
-        owner = invoking_user()
+        # The image and its map are in a folder the user owns, and ddrescue
+        # runs as root, because it reads the drive. Given the two names, it
+        # would write as root to whatever the names lead to by then - a link
+        # left there, pointing at a file of the system, would have that file
+        # overwritten with the drive. So both are opened here, as the user:
+        # what the user could not write themselves does not open. ddrescue
+        # is then handed these two open files, never their names, and the
+        # files are the user's from the start - nothing is given to them
+        # afterwards by name either.
+        image = record = None
         with self.as_user():
             try:
                 room = os.statvfs(os.path.dirname(path))
             except OSError as exc:
                 raise Refusal("%s: %s" % (os.path.dirname(path),
                                           exc.strerror or exc))
-            have = os.path.getsize(path) if os.path.exists(path) else 0
-            if room.f_bavail * room.f_frsize < source.size - have:
-                raise Refusal(
-                    "There is not enough room for the image: it needs %s "
-                    "and %s is free there."
-                    % (_megabytes(source.size),
-                       _megabytes(room.f_bavail * room.f_frsize)))
-            if resume:
-                if not os.path.isfile(path) or not os.path.isfile(mapfile):
-                    raise Refusal("There is no unfinished image at %s to "
-                                  "carry on with." % path)
-            else:
-                try:
-                    os.close(os.open(path, os.O_WRONLY | os.O_CREAT
-                                     | os.O_EXCL | os.O_NOFOLLOW, 0o644))
-                except FileExistsError:
-                    raise Refusal("%s already exists." % path)
-                except OSError as exc:
-                    raise Refusal("Cannot create %s: %s"
-                                  % (path, exc.strerror or exc))
+            try:
+                if resume:
+                    image = self.open_own(path, create=False)
+                    record = self.open_own(mapfile, create=False)
+                else:
+                    if os.path.lexists(path):
+                        raise Refusal("%s already exists." % path)
+                    # A map without its image would make ddrescue take the
+                    # parts it lists as already copied.
+                    if os.path.lexists(mapfile):
+                        raise Refusal(
+                            "%s is in the way: it is the record of an "
+                            "earlier rescue. Carry on with that one, or move "
+                            "the record away." % mapfile)
+                    image = self.open_own(path, create=True)
+                    try:
+                        record = self.open_own(mapfile, create=True)
+                    except Refusal:
+                        os.unlink(path)
+                        raise
+                have = os.fstat(image).st_size
+                if room.f_bavail * room.f_frsize < source.size - have:
+                    if not resume:
+                        os.unlink(path)
+                        os.unlink(mapfile)
+                    raise Refusal(
+                        "There is not enough room for the image: it needs %s "
+                        "and %s is free there."
+                        % (_megabytes(source.size),
+                           _megabytes(room.f_bavail * room.f_frsize)))
+            except BaseException:
+                for handle in (image, record):
+                    if handle is not None:
+                        os.close(handle)
+                raise
         names = (["unmount"] if mounted else []) + ["copy", "retry"]
 
         def begin(key, text):
@@ -5215,6 +5289,9 @@ class Helper:
 
         stopped = ("Stopped. What was copied is kept: choose the same file "
                    "again to carry on from there.")
+        # /dev/fd/N reaches the file that is open as N, whatever is at its
+        # name by the time ddrescue opens it.
+        files = ["/dev/fd/%d" % image, "/dev/fd/%d" % record]
         try:
             with self.locked():
                 if mounted:
@@ -5223,22 +5300,20 @@ class Helper:
                 begin("copy", "Copying everything that reads without "
                       "trouble")
                 self.stream([ddrescue, "--idirect", "--no-scrape",
-                             source.path, path, mapfile],
+                             source.path] + files,
                             "Copying the drive", on_line=follow, ok=(0,),
-                            keep=12, stopped_text=stopped)
+                            keep=12, stopped_text=stopped,
+                            pass_fds=(image, record))
                 begin("retry", "Going back to the areas that did not read")
                 self.stream([ddrescue, "--idirect", "--retry-passes=2",
-                             source.path, path, mapfile],
+                             source.path] + files,
                             "Reading the difficult areas", on_line=follow,
-                            ok=(0,), keep=12, stopped_text=stopped)
+                            ok=(0,), keep=12, stopped_text=stopped,
+                            pass_fds=(image, record))
+            rescued, missing = self._map_totals(record)
         finally:
-            for name in (path, mapfile):
-                try:
-                    if owner is not None:
-                        os.chown(name, owner[0], owner[1])
-                except OSError:
-                    pass
-        rescued, missing = self._map_totals(mapfile)
+            os.close(image)
+            os.close(record)
         return {"source": source.path, "path": path, "map": mapfile,
                 "size": source.size, "rescued": rescued, "missing": missing,
                 "was_mounted": mounted}

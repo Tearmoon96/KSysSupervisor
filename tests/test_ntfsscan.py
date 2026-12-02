@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -240,6 +241,52 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(found[40]["name"], "old.txt")
         self.assertEqual(ntfsscan.read_records("/nonexistent"), {})
 
+
+
+class TornAttributeTest(unittest.TestCase):
+    """A record on a drive that has been written over can say anything
+    about itself; one that points past its own end is passed over, and the
+    records after it are still read."""
+
+    @staticmethod
+    def torn(kind, beyond=False):
+        out = bytearray(record(40, "torn.txt"))
+        # Undo the sector ends, change the record, put them back.
+        for sector in (1, 2):
+            end = sector * 512
+            out[end - 2:end] = out[48 + sector * 2:50 + sector * 2]
+        struct.pack_into("<H", out, 20, 1008)        # the first attribute
+        struct.pack_into("<I", out, 24, 1024)        # all of it in use
+        struct.pack_into("<II", out, 1008, kind, 16)
+        out[1016] = 1 if beyond else 0
+        for sector in (1, 2):
+            end = sector * 512
+            out[48 + sector * 2:50 + sector * 2] = out[end - 2:end]
+            out[end - 2:end] = out[48:50]
+        return bytes(out)
+
+    def test_an_attribute_cut_off_by_the_end_of_the_record(self):
+        for kind, beyond in ((0x30, False), (0x80, False), (0x80, True)):
+            self.assertIsNone(
+                ntfsscan.parse_record(self.torn(kind, beyond)),
+                "kind %#x" % kind)
+
+    def test_the_records_after_it_are_still_read(self):
+        folder, path = records_file([
+            (4096, self.torn(0x30)),
+            (8192, record(41, "kept.txt", data=b"here")),
+            (12288, self.torn(0x80, True)),
+            (16384, record(42, "also.txt", data=b"there"))])
+        self.addCleanup(shutil.rmtree, folder, True)
+        found = ntfsscan.read_records(path)
+        self.assertEqual(sorted(r["name"] for r in found.values()),
+                         ["also.txt", "kept.txt"])
+
+    def test_a_record_cut_short_inside_an_attribute_is_no_record(self):
+        # Whatever a parser finds missing, the answer is "not a record".
+        with mock.patch.object(ntfsscan, "_parsed",
+                               side_effect=struct.error("short")):
+            self.assertIsNone(ntfsscan.parse_record(record(40, "a.txt")))
 
 
 class OlderLayoutTest(unittest.TestCase):

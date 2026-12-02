@@ -12,9 +12,14 @@ and that one asks for the smallest load it can.
 import multiprocessing as mp
 import os
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 from ksyssupervisor import series, stress
 
@@ -361,6 +366,282 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(state.elapsed, 0.0)
 
 
+class HaltTest(unittest.TestCase):
+    def test_halt_ends_the_load_without_waiting_for_it(self):
+        """What the temperature limit calls, from whatever thread it is
+        on: the workers are told, and end by themselves."""
+        config = stress.StressConfig(cpu_enabled=True, cpu_workers=1,
+                                     cpu_physical_only=True, cpu_percent=1)
+        session = stress.StressSession(config)
+        session.start()
+        self.addCleanup(session.stop)
+        caller = threading.Thread(target=session.halt)
+        caller.start()
+        caller.join()
+        deadline = time.time() + 10
+        while session.running and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(session.running, "the worker went on")
+        # Before a start and after a stop there is nothing to tell.
+        session.stop()
+        session.halt()
+        stress.StressSession(stress.StressConfig()).halt()
+
+
+class ParentTest(unittest.TestCase):
+    """A worker ends with the application that started it."""
+
+    def test_the_kernel_is_asked_to_end_the_worker_with_its_parent(self):
+        asked = []
+        gone = stress.tie_to_parent(parent_pid=os.getppid(),
+                                    prctl=lambda *args: asked.append(args))
+        self.assertEqual(asked, [(stress.PR_SET_PDEATHSIG,
+                                  int(signal.SIGKILL), 0, 0, 0)])
+        self.assertFalse(gone())
+
+    def test_where_that_cannot_be_asked_the_worker_looks_itself(self):
+        def refused(*_args):
+            raise OSError("no prctl here")
+
+        gone = stress.tie_to_parent(parent_pid=4242, prctl=refused)
+        with mock.patch.object(stress.os, "getppid", lambda: 4242):
+            self.assertFalse(gone())
+        # Handed to whatever collects orphans: the parent is no more.
+        with mock.patch.object(stress.os, "getppid", lambda: 1):
+            self.assertTrue(gone())
+
+    def test_called_outside_a_worker_nothing_is_arranged(self):
+        asked = []
+        gone = stress.tie_to_parent(prctl=lambda *args: asked.append(args))
+        self.assertEqual(asked, [])
+        self.assertFalse(gone())
+
+    def test_a_worker_does_not_outlive_an_application_that_was_killed(self):
+        """Killed outright, the application tells its workers nothing.
+        They used to go on loading the machine until someone found them."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            "import multiprocessing as mp, os, time\n"
+            "from ksyssupervisor import stress\n"
+            "if __name__ == '__main__':\n"
+            "    ctx = mp.get_context('spawn')\n"
+            "    duty, stop = ctx.Value('d', 0.01), ctx.Event()\n"
+            "    cpu = sorted(os.sched_getaffinity(0))[0]\n"
+            "    worker = ctx.Process(target=stress._cpu_worker,\n"
+            "                         args=(cpu, duty, stop), daemon=True)\n"
+            "    worker.start()\n"
+            "    print(worker.pid, flush=True)\n"
+            "    time.sleep(120)\n")
+        parent = subprocess.Popen(
+            [sys.executable, "-c", code], cwd=root, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True, env=dict(os.environ, PYTHONPATH=root))
+        self.addCleanup(parent.stdout.close)
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        worker = int(parent.stdout.readline())
+
+        def finish():
+            try:
+                os.kill(worker, signal.SIGKILL)
+            except OSError:
+                pass
+        self.addCleanup(finish)
+
+        def alive():
+            try:
+                with open("/proc/%d/stat" % worker) as handle:
+                    return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+            except OSError:
+                return False
+
+        # Up and loading before its parent goes.
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                with open("/proc/%d/cmdline" % worker) as handle:
+                    if "spawn_main" in handle.read():
+                        break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        time.sleep(0.5)
+        self.assertTrue(alive(), "the worker never ran")
+        parent.kill()
+        parent.wait()
+        deadline = time.time() + 5
+        while alive() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(), "the worker outlived its parent")
+
+
+class LimitGuardTest(unittest.TestCase):
+    """The temperature limit by itself: no window, no thread of Qt's."""
+
+    def setUp(self):
+        self.now = [1000.0]
+        self.halted = threading.Event()
+        # A tick this long never comes: the guard's own thread stays out of
+        # the tests that drive it by hand.
+        self.guard = stress.LimitGuard(timeout=10.0, tick=3600,
+                                       clock=lambda: self.now[0])
+        self.addCleanup(self.guard.disarm)
+
+    @staticmethod
+    def readings(*values):
+        return {"r%d" % n: ("Sensor %d" % n, value)
+                for n, value in enumerate(values)}
+
+    def test_a_reading_at_the_limit_ends_the_test_from_any_thread(self):
+        self.guard.arm(self.halted.set, 80)
+        self.guard.feed(self.readings(50.0, 79.9))
+        self.assertFalse(self.halted.is_set())
+        self.assertIsNone(self.guard.tripped)
+
+        with self.assertLogs("KSysSupervisor", "WARNING"):
+            feeder = threading.Thread(
+                target=self.guard.feed, args=(self.readings(60.0, 91.5,
+                                                            85.0),))
+            feeder.start()
+            feeder.join()
+        self.assertTrue(self.halted.is_set())
+        self.assertEqual(self.guard.tripped,
+                         (stress.LimitGuard.LIMIT, "Sensor 1", 91.5, 80))
+
+    def test_it_trips_once(self):
+        calls = []
+        self.guard.arm(lambda: calls.append(1), 80)
+        with self.assertLogs("KSysSupervisor", "WARNING"):
+            self.guard.feed(self.readings(90.0))
+        self.guard.feed(self.readings(95.0))
+        self.now[0] += 60
+        self.guard.check()
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.guard.tripped[2], 90.0)
+
+    def test_readings_that_stop_arriving_end_the_test(self):
+        self.guard.arm(self.halted.set, 80)
+        self.now[0] += 9
+        self.guard.check()
+        self.assertFalse(self.halted.is_set())
+        self.guard.feed(self.readings(40.0))        # fed again: starts over
+        self.now[0] += 9
+        self.guard.check()
+        self.assertFalse(self.halted.is_set())
+        # Readings without a temperature among them feed nothing.
+        self.guard.feed({})
+        self.now[0] += 2
+        with self.assertLogs("KSysSupervisor", "WARNING"):
+            self.guard.check()
+        self.assertTrue(self.halted.is_set())
+        self.assertEqual(self.guard.tripped,
+                         (stress.LimitGuard.SILENT, 10.0, 80))
+
+    def test_warned_only_nothing_ends_the_test(self):
+        self.guard.arm(self.halted.set, None)
+        self.guard.feed(self.readings(120.0))
+        self.now[0] += 3600
+        self.guard.check()
+        self.assertFalse(self.halted.is_set())
+        self.assertIsNone(self.guard.tripped)
+
+    def test_the_limit_can_be_changed_while_a_test_runs(self):
+        self.guard.arm(self.halted.set, 95)
+        self.guard.feed(self.readings(85.0))
+        self.assertFalse(self.halted.is_set())
+        self.guard.set_limit(80)
+        with self.assertLogs("KSysSupervisor", "WARNING"):
+            self.guard.feed(self.readings(85.0))
+        self.assertTrue(self.halted.is_set())
+
+    def test_disarmed_it_does_nothing(self):
+        self.guard.arm(self.halted.set, 80)
+        self.guard.disarm()
+        self.assertFalse(self.guard.armed)
+        self.guard.feed(self.readings(99.0))
+        self.now[0] += 60
+        self.guard.check()
+        self.assertFalse(self.halted.is_set())
+
+    def test_a_halt_that_fails_is_still_a_trip(self):
+        def broken():
+            raise RuntimeError("gone")
+
+        self.guard.arm(broken, 80)
+        with self.assertLogs("KSysSupervisor", "WARNING"):
+            self.guard.feed(self.readings(90.0))
+        self.assertEqual(self.guard.tripped[0], stress.LimitGuard.LIMIT)
+
+    def test_its_own_thread_notices_the_silence(self):
+        """Nobody calls check(): the window that used to is exactly what
+        may be held up."""
+        guard = stress.LimitGuard(timeout=lambda: 0.05, tick=0.01)
+        self.addCleanup(guard.disarm)
+        with self.assertLogs("KSysSupervisor", "WARNING"):
+            guard.arm(self.halted.set, 80)
+            self.assertTrue(self.halted.wait(5), "left running blind")
+        self.assertEqual(guard.tripped[0], stress.LimitGuard.SILENT)
+
+
+class GpuReaderTest(unittest.TestCase):
+    """A card read through a command is read off the painting thread."""
+
+    class Card:
+        nvidia_index = 0
+
+        def __init__(self):
+            self.threads = []
+
+        def busy_percent(self):
+            self.threads.append(threading.get_ident())
+            return 87
+
+        def vram_used(self):
+            return 3 * 1024 ** 3
+
+    def test_the_numbers_are_the_last_ones_read(self):
+        card = self.Card()
+        reader = stress.GpuReader(card)
+        self.assertEqual(reader.last(), (None, None))
+        reader.read()
+        self.assertEqual(reader.last(), (87, 3 * 1024 ** 3))
+
+    def test_the_session_asks_the_reader_not_the_card(self):
+        card = self.Card()
+        config = stress.StressConfig(gpu_enabled=True, gpu_percent=50)
+        session = stress.StressSession(config, gpu=card)
+        session._gpu_reader = stress.GpuReader(card)
+        session._gpu_reader.read()
+        card.threads.clear()
+        state = session.status()
+        self.assertEqual((state.gpu_measured, state.vram_used),
+                         (87, 3 * 1024 ** 3))
+        self.assertEqual(card.threads, [], "read while painting")
+        session.stop()
+        self.assertIsNone(session._gpu_reader)
+
+    def test_it_reads_on_a_thread_of_its_own_until_stopped(self):
+        card = self.Card()
+        reader = stress.GpuReader(card, interval=0.01)
+        reader.start()
+        deadline = time.time() + 5
+        while reader.last() == (None, None) and time.time() < deadline:
+            time.sleep(0.01)
+        reader.stop()
+        self.assertEqual(reader.last()[0], 87)
+        self.assertNotIn(threading.get_ident(), card.threads)
+
+    def test_a_card_read_from_a_file_is_read_directly(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        write(os.path.join(folder, "gpu_busy_percent"), "42")
+        target = stress.GpuTarget(key="gpu:0", name="Card", driver="amdgpu",
+                                  path=folder)
+        session = stress.StressSession(
+            stress.StressConfig(gpu_enabled=True, gpu_percent=50), gpu=target)
+        self.assertEqual(session.status().gpu_measured, 42)
+
+
 class MemoryHeadroomTest(unittest.TestCase):
     def test_reports_plausible_numbers(self):
         available, total = stress.memory_headroom()
@@ -429,6 +710,54 @@ class SafetyWindowTest(unittest.TestCase):
         window.take_sample(self._sample(72.0))
         self.assertFalse(window.is_running(), "did not stop at the limit")
         self.assertIn("70", window.status.text())
+
+    def test_the_limit_holds_while_the_window_cannot_paint(self):
+        """The limit used to be checked by the window's own thread. With
+        that thread held up - by a slow repair in the Disk Utility, say -
+        the test ran on above the limit for as long as it took."""
+        window = self.window(limit=70)
+        window.start()
+        session = window.session
+        self.assertTrue(session.running)
+
+        # As the worker's thread delivers a sample; this thread, the one
+        # that paints, does nothing at all meanwhile.
+        feeder = threading.Thread(target=window.feed_guard,
+                                  args=(self._sample(88.0),))
+        feeder.start()
+        feeder.join()
+        deadline = time.time() + 10
+        while session.running and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(session.running, "the load went on")
+
+        # Back at work, the window says what happened.
+        window._refresh()
+        self.assertIsNone(window.session)
+        self.assertIn("88", window.status.text())
+        self.assertIn("70", window.status.text())
+
+    def test_the_limit_follows_the_controls_while_a_test_runs(self):
+        window = self.window(limit=95)
+        window.start()
+        window.take_sample(self._sample(85.0))
+        self.assertTrue(window.is_running())
+        window.limit_spin.setValue(80)
+        window.take_sample(self._sample(85.0))
+        self.assertFalse(window.is_running())
+
+        window = self.window(limit=70)
+        window.start()
+        window.warn_choice.setChecked(True)         # warn only, after all
+        window.take_sample(self._sample(99.0))
+        self.assertTrue(window.is_running())
+
+    def test_the_limit_is_let_go_of_when_the_test_stops(self):
+        window = self.window(limit=70)
+        window.start()
+        self.assertTrue(window._guard.armed)
+        window.stop()
+        self.assertFalse(window._guard.armed)
 
     def test_a_shared_label_cannot_hide_the_hotter_reading(self):
         """Two devices can report the same label. Keyed by label, whichever
@@ -526,7 +855,8 @@ class SafetyWindowTest(unittest.TestCase):
                                               window.topology, None)
         window.session.start()
         window._set_running(True)
-        window._last_sample = time.monotonic() - 5
+        window._guard.arm(window.session.halt, window._limit())
+        window._guard.fed_at(time.monotonic() - 5)
         window._refresh()
         self.assertTrue(window.is_running())
 

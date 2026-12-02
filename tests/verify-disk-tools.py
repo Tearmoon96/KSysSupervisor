@@ -2748,6 +2748,43 @@ def check_rescue(loops, client, caller):
     except diskctl.HelperError as exc:
         check("an existing image is not overwritten", "already exists"
               in str(exc), str(exc))
+
+    # ddrescue runs as root, in the user's folder: a link left there at the
+    # name of the image or of its map must not lead it to a file of root's.
+    victim = os.path.join(loops.directory, "a-file-of-roots")
+    with open(victim, "w") as handle:
+        handle.write("root's own")
+    os.chmod(victim, 0o644)
+    trap = os.path.join(work, "trap.img")
+    os.symlink(victim, trap + ".map")
+    if caller is not None:
+        os.lchown(trap + ".map", caller, -1)
+    try:
+        do(dict(ask("rescue_image", bad), path=trap))
+        failed("a link at the map's name is refused", "the rescue ran")
+    except diskctl.HelperError as exc:
+        check("a link at the map's name is refused", "in the way" in str(exc)
+              and not os.path.lexists(trap), str(exc))
+    os.remove(trap + ".map")
+    open(trap + ".map", "w").close()
+    os.symlink(victim, trap)
+    if caller is not None:
+        os.chown(trap + ".map", caller, -1)
+        os.lchown(trap, caller, -1)
+    try:
+        do(dict(ask("rescue_image", bad), path=trap, resume=True))
+        failed("carrying on through a link is refused", "the rescue ran")
+    except diskctl.HelperError as exc:
+        check("carrying on through a link is refused", "is a link"
+              in str(exc), str(exc))
+    with open(victim) as handle:
+        intact = handle.read() == "root's own"
+    owner = os.stat(victim).st_uid
+    check("the file of root's the links pointed at is untouched",
+          intact and owner == 0, "content %s, owner %d"
+          % ("intact" if intact else "CHANGED", owner))
+    for name in (trap, trap + ".map", victim):
+        os.remove(name)
     loops.unmap(bad)
 
     # Stopped partway, then carried on with the same file.

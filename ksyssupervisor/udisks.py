@@ -263,8 +263,11 @@ def _stick_mount(device, run=None):
                        run).strip()
     except UDisksError:
         pass
-    name = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_") or \
-        os.path.basename(device)
+    # A label of dots alone is no name: "." would be the folder all the
+    # mount points are in, and the next volume mounted would then be given
+    # a folder made on this one.
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_").lstrip(".") \
+        or os.path.basename(device)
     point = os.path.join(STICK_MOUNTS, name)
     serial = 1
     while os.path.exists(point) and os.listdir(point):
@@ -272,7 +275,9 @@ def _stick_mount(device, run=None):
         point = os.path.join(STICK_MOUNTS, "%s-%d" % (name, serial))
     os.makedirs(point, exist_ok=True)
     try:
-        _plain(["mount", device, point], run)
+        # Nothing on a drive looked at from here is a program of this
+        # system's or one of its devices, whatever the drive says.
+        _plain(["mount", "-o", "nosuid,nodev", device, point], run)
     except UDisksError:
         try:
             os.rmdir(point)

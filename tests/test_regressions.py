@@ -532,6 +532,92 @@ class StorageTest(TempTree):
 # lives in display.Staleness, where it needs no window at all, and is
 # covered by tests/test_display.py.
 
+class UnexpectedErrorTest(unittest.TestCase):
+    """The message for an error nobody caught runs the event loop while it
+    is open. An error raised from a timer therefore came round again each
+    second, and put a new message on top of the last without end."""
+
+    def setUp(self):
+        import sys
+        self.addCleanup(setattr, sys, "excepthook", sys.excepthook)
+
+    def test_one_message_at_a_time_and_the_rest_in_the_log(self):
+        from ksyssupervisor import app as app_mod
+        shown = []
+
+        def critical(_parent, _title, text):
+            shown.append(text)
+            if len(shown) < 5:
+                # The timer fires again while the message is open.
+                self.report(ValueError("again %d" % len(shown)))
+
+        with unittest.mock.patch("PyQt6.QtWidgets.QMessageBox.critical",
+                                 critical), \
+                unittest.mock.patch.object(app_mod, "log") as log:
+            self.handler = app_mod.install_excepthook()
+            self.report(ValueError("first"))
+            self.assertEqual(len(shown), 1)
+            self.assertIn("first", shown[0])
+            # Every one of them is in the log all the same.
+            self.assertEqual(log.critical.call_count, 2)
+            # Once it is closed, the next error is shown again.
+            self.report(ValueError("later"))
+            self.assertEqual(len(shown), 2)
+            self.assertIn("later", shown[1])
+
+    def report(self, error):
+        self.handler(type(error), error, None)
+
+    def test_a_message_that_cannot_be_shown_does_not_silence_the_next(self):
+        from ksyssupervisor import app as app_mod
+        told = []
+        with unittest.mock.patch("PyQt6.QtWidgets.QMessageBox.critical",
+                                 side_effect=RuntimeError("no display")), \
+                unittest.mock.patch.object(app_mod, "log"), \
+                unittest.mock.patch.object(
+                    app_mod, "emergency_notify",
+                    lambda title, detail: told.append(detail)):
+            self.handler = app_mod.install_excepthook()
+            self.report(ValueError("one"))
+            self.report(ValueError("two"))
+        self.assertEqual(len(told), 2)
+
+
+class BlockingCallTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_the_result_or_what_went_wrong_comes_back(self):
+        import threading
+        from ksyssupervisor.widgets import run_blocking
+        here = threading.get_ident()
+        result, error = run_blocking(threading.get_ident)
+        self.assertIsNone(error)
+        self.assertNotEqual(result, here)
+
+        def fails():
+            raise ValueError("no")
+
+        result, error = run_blocking(fails)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, ValueError)
+
+    def test_a_call_that_ends_by_exiting_still_hands_something_back(self):
+        """Not an Exception, so it used to slip past: nothing was handed
+        back and the caller failed on an empty list instead."""
+        from ksyssupervisor.widgets import run_blocking
+
+        def leaves():
+            raise SystemExit(3)
+
+        result, error = run_blocking(leaves)
+        self.assertIsNone(result)
+        self.assertIsInstance(error, SystemExit)
+
+
 class ApplicationNameTest(unittest.TestCase):
     """Named after the QApplication was built, the app left Breeze reading a
     copy of KDE's config that a colour-scheme switch never reloaded - the

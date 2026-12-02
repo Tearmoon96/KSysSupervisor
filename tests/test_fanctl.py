@@ -824,13 +824,14 @@ class BundledHelperTest(unittest.TestCase):
         seen = {}
 
         def fake_pkexec(command):
-            self.assertEqual(command[0], "pkexec")
-            script = command[-1]
-            with open(script) as handle:
-                seen["script"] = handle.read()
-            seen["stage"] = os.path.dirname(script)
+            self.assertEqual(command[:3], ["pkexec", "/bin/sh", "-c"])
+            seen["script"] = command[3]
+            seen["args"] = command[5:]
+            seen["stage"] = os.path.dirname(command[5])
             seen["mode"] = os.stat(seen["stage"]).st_mode & 0o777
             seen["files"] = sorted(os.listdir(seen["stage"]))
+            with open(os.path.join(seen["stage"], "policy")) as handle:
+                seen["policy"] = handle.read()
             return 0, ""
 
         ok, message = fanctl.install_bundled_helper(runner=fake_pkexec)
@@ -844,16 +845,79 @@ class BundledHelperTest(unittest.TestCase):
 
         # The polkit action must point at the installed path, never at the
         # staging copy - it authorises whatever path it names.
-        self.assertIn(fanctl.HELPER_INSTALL_PATH, seen["script"])
-        self.assertIn("@HELPER_PATH@", seen["script"])
+        self.assertIn(fanctl.HELPER_INSTALL_PATH, seen["policy"])
+        self.assertNotIn("@HELPER_PATH@", seen["policy"])
         self.assertIn("-o root -g root", seen["script"])
         self.assertNotIn("chmod 777", seen["script"])
+        # Root gets no script file to run, only (source, checksum,
+        # destination, mode) for each file; the checksum is what lets it
+        # refuse a file swapped while the password prompt was open.
+        self.assertNotIn("install.sh", seen["files"])
+        self.assertEqual(len(seen["args"]) % 4, 0)
+        self.assertEqual(seen["args"][2:4], [fanctl.HELPER_INSTALL_PATH, "755"])
+        self.assertRegex(seen["args"][1], r"^[0-9a-f]{64}$")
+
+    def run_root_step(self, files, tamper=None):
+        """ROOT_INSTALL itself, as this user: a scratch folder standing in
+        for root's, and an "install" that copies without changing owner."""
+        from ksyssupervisor import helperbase
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        shim = os.path.join(work, "bin")
+        os.makedirs(shim)
+        with open(os.path.join(shim, "install"), "w") as handle:
+            handle.write('#!/bin/sh\nfor a in "$@"; do src=$dst; dst=$a; done\n'
+                         'mkdir -p "$(dirname "$dst")" && cp "$src" "$dst"\n')
+        os.chmod(os.path.join(shim, "install"), 0o755)
+        root_work = os.path.join(work, "root")
+        os.makedirs(root_work)
+        command = helperbase.root_install_command(files, work=root_work)
+        if tamper:
+            tamper()
+        env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
+        done = subprocess.run(command[1:], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+        return done.returncode, done.stdout.decode(), os.listdir(root_work)
+
+    def test_roots_step_installs_what_was_checksummed(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        sources = []
+        for name in ("a", "b"):
+            path = os.path.join(folder, name)
+            with open(path, "w") as handle:
+                handle.write("content of " + name)
+            sources.append((path, os.path.join(folder, "out", name), "644"))
+        code, output, left = self.run_root_step(sources)
+        self.assertEqual(code, 0, output)
+        with open(os.path.join(folder, "out", "b")) as handle:
+            self.assertEqual(handle.read(), "content of b")
+        self.assertEqual(left, [])
+
+    def test_roots_step_installs_nothing_when_a_file_was_swapped(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        sources = []
+        for name in ("a", "b"):
+            path = os.path.join(folder, name)
+            with open(path, "w") as handle:
+                handle.write("content of " + name)
+            sources.append((path, os.path.join(folder, "out", name), "644"))
+
+        def tamper():
+            with open(sources[1][0], "w") as handle:
+                handle.write("something else entirely")
+        code, output, left = self.run_root_step(sources, tamper)
+        self.assertEqual(code, 3)
+        self.assertIn("Nothing was installed", output)
+        self.assertFalse(os.path.exists(os.path.join(folder, "out")))
+        self.assertEqual(left, [])
 
     def test_the_staging_directory_does_not_survive(self):
         stage = {}
 
         def fake_pkexec(command):
-            stage["path"] = os.path.dirname(command[-1])
+            stage["path"] = os.path.dirname(command[5])
             return 0, ""
 
         fanctl.install_bundled_helper(runner=fake_pkexec)

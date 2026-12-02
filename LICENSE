@@ -34,9 +34,22 @@ licensed under CC BY-NC-SA 4.0 or any other open license.
   You MUST   replace the icon with your own if you distribute a modified
              version or a fork of KSysSupervisor.
 
+Permission for any other use of the icon must be obtained in writing from
+the copyright holder.
+
+-----------------------------------------------------------------------
+THIRD-PARTY FILES
+-----------------------------------------------------------------------
+
+The files in ksyssupervisor/mdassets/mermaid, ksyssupervisor/mdassets/katex
+and ksyssupervisor/mdassets/icons are not part of this project's own work.
+They are distributed unchanged under their own licenses - Mermaid and KaTeX
+under the MIT License, the Lucide icons under the ISC License - whose full
+texts are the LICENSE files in those folders. mdassets/SOURCES.txt names the
+versions. ksyssupervisor/mdassets/kss.js is this project's own.
+
 Everything else in this project remains under CC BY-NC-SA 4.0 as described
-above. Permission for any other use of the icon must be obtained in writing
-from the copyright holder.
+above.
 
 -----------------------------------------------------------------------
 

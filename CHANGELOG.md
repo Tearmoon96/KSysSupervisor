@@ -3,9 +3,9 @@
 All notable changes to KSysSupervisor. Versions follow
 [semantic versioning](https://semver.org); each release is tagged `v<version>`
 on GitHub and ships as an AppImage and as a Python archive with
-`install.sh` / `uninstall.sh`.
+`install.sh` / `uninstall.sh` - since the Markdown viewer, in three editions.
 
-## Unreleased
+## 1.1.0
 
 - Disk Utility (Tools menu): every drive and volume with its filesystem,
   mount point and usage, and each drive's health from its SMART data - SSD
@@ -89,6 +89,57 @@ on GitHub and ships as an AppImage and as a Python archive with
   Fedora 45, Python 3.15), `install.sh` and updates kept the old virtual
   environment, whose installed packages the new Python no longer finds. It
   is now made again.
+- Markdown viewer (Tools menu, `--markdown FILE`, and "Open With" for `.md`
+  files): shows notes the way Obsidian does - callouts with their icons,
+  `[[links]]` and `![[embeds]]` found anywhere in the vault, #tags,
+  highlights, tasks, footnotes, tables, code in colour, the properties block,
+  and with Qt WebEngine Mermaid diagrams and LaTeX math. View, and Edit (the
+  text on the left, a preview that follows it as you type on the right); ticking a task
+  in the preview ticks it in the file; follows changes made by other programs;
+  find, zoom, back and forward, export to PDF. Help can make it the default
+  for Markdown files.
+- The Markdown viewer treats every note as untrusted: HTML is rebuilt from
+  an allowlist, the page forbids foreign script and makes no network request
+  (pictures from the internet are an option, off by default), nothing is
+  stored by the preview, links never start programs or scripts, and deeply
+  nested or pathological notes are cut short instead of freezing the window.
+- Updates and helper installation as root: root now takes its own copy of
+  what it is about to install and checks it against the checksum made before
+  the password prompt, so files swapped while the prompt is open are refused.
+  Only release files of this project's repository are downloaded; a download
+  that is cut short, too large or too slow is given up; two copies cannot
+  update at once; a new AppImage is on the disk for certain before the old
+  one is deleted.
+- `install.sh`: dependencies are installed before the new files are swapped
+  in, so a failed download leaves the old version working; a system-wide
+  install is readable by everyone whatever the caller's umask; as root, pip
+  takes ready-made packages only and ignores the environment's
+  configuration; a home folder with spaces, quotes, `$` or `%` in its name
+  no longer breaks the launcher or the menu entries. `uninstall.sh` removes
+  another user's files as that user, and checks before reporting success.
+- Building: the AppImage's interpreter, packing tool and every Python
+  package are pinned by checksum; a release archive packs to the same bytes
+  every time; a partial build can no longer be written into `release/`.
+- The log file is private to the user and is rotated while the application
+  runs, not only when it starts.
+- Where the system does not allow the web engine's sandbox (Ubuntu 24.04
+  and later), the Markdown viewer shows diagrams and math as their source
+  instead of failing to start, and offers to run the engine without the
+  sandbox after explaining the risk and asking for it to be accepted.
+- Fixed: rescuing a failing drive to an image wrote the image's map file,
+  as root, to whatever its name led to, and then gave the file found there
+  to the user - a link left at that name could have a system file
+  overwritten or handed over. The image and the map are now opened as the
+  user, links and other files refused, and ddrescue writes only to those
+  open files. The disk helper's work as the user now also drops root's
+  groups.
+- Updates are no longer installed without asking: a new release is shown
+  and installed when you say so. **Help → Install Updates Automatically**
+  turns the old behaviour back on.
+- Releases now come in three editions, each as an AppImage and a Python
+  archive: Standard (no Markdown viewer; the same names as before, so
+  existing copies keep updating), Markdown, and Markdown + engine (with Qt
+  WebEngine bundled). The updater keeps each copy on its own edition.
 
 ## 1.0.0
 

@@ -668,8 +668,17 @@ class CopyActions:
         """Put the system together on a thread, then have the helper write
         it. The folder is removed afterwards either way: building it again
         takes seconds, keeping it takes 150 MB."""
-        folder = folder or os.path.join(rescuebuild.cache_folder(), "stage")
-        shutil.rmtree(folder, ignore_errors=True)
+        if folder is None:
+            try:
+                folder = rescuebuild.stage_folder()
+            except OSError as exc:
+                self.notify("Make a Recovery Stick",
+                            "A folder to put the recovery system together "
+                            "in could not be made: %s"
+                            % (exc.strerror or exc))
+                return
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
         state = {"text": "Putting the recovery system together..."}
 
         def progress(text, done=0, total=0):

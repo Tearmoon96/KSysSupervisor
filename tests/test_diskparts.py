@@ -498,8 +498,8 @@ class GrowLastTest(PartCase):
         result = self.grow()
         self.assertEqual(self.entry("sdx2")["size"], self.new // 512)
         self.assertEqual((result["old"], result["new"]), (8 * MIB, self.new))
-        names = [n for n in self.tools.names() if n in ("sfdisk", "resize2fs")
-                 and n]
+        names = [n for n in self.tools.names()
+                 if n in ("sfdisk", "resize2fs")]
         self.assertEqual(names[-1], "resize2fs")
         self.assertEqual([a[:2] for a in self.tools.of("e2fsck")],
                          [["-f", "-n"], ["-f", "-p"], ["-f", "-n"]])

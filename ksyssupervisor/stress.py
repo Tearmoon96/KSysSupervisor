@@ -12,10 +12,13 @@ reliably returned when the process that allocated it exits.
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import multiprocessing as mp
 import os
 import re
+import signal
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -374,6 +377,41 @@ def _mark_as_oom_victim():
         pass                            # not fatal, just less polite
 
 
+#: prctl(2): have the kernel send this process a signal when its parent dies.
+PR_SET_PDEATHSIG = 1
+
+
+def tie_to_parent(parent_pid=None, prctl=None):
+    """Make this worker end with the application that started it. Returns
+    a function that says whether that application is gone.
+
+    A worker only ever stopped when asked. But an application that is
+    killed, or crashes, asks nothing: its workers went on loading the
+    machine with nobody watching the temperatures, until someone found them
+    in the process list. Now the kernel ends the worker the moment its
+    parent dies. Where that cannot be arranged, the worker looks each time
+    round whether its parent is still the one that started it.
+
+    The kernel's signal follows the thread that started the worker, which
+    is the application's main one. Run in the test suite's own process (a
+    worker called directly) there is no such parent, and nothing is
+    arranged.
+    """
+    if parent_pid is None:
+        parent = mp.parent_process()
+        parent_pid = None if parent is None else parent.pid
+    if parent_pid is None:
+        return lambda: False
+    try:
+        if prctl is None:
+            prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass                            # the check below still holds
+    # Also right now: the parent may have died before the line above.
+    return lambda: os.getppid() != parent_pid
+
+
 def _cpu_worker(cpu, duty_value, stop):
     """Burn a fixed fraction of one CPU until told to stop.
 
@@ -381,6 +419,7 @@ def _cpu_worker(cpu, duty_value, stop):
     the parent's correction loop can steer this without restarting it.
     """
     _mark_as_oom_victim()
+    orphaned = tie_to_parent()
     try:
         os.sched_setaffinity(0, {cpu})
     except (AttributeError, OSError):
@@ -388,7 +427,7 @@ def _cpu_worker(cpu, duty_value, stop):
         pass
 
     accumulator = 0.0
-    while not stop.is_set():
+    while not stop.is_set() and not orphaned():
         duty = max(0.01, min(1.0, duty_value.value))
         start = time.perf_counter()
         deadline = start + SLICE_SECONDS * duty
@@ -412,11 +451,13 @@ def _ram_worker(total_bytes, stop, progress):
     is what makes this a memory test rather than a bookkeeping exercise.
     """
     _mark_as_oom_victim()
+    orphaned = tie_to_parent()
     blocks = []
     committed = 0
 
     try:
-        while committed < total_bytes and not stop.is_set():
+        while committed < total_bytes and not stop.is_set() \
+                and not orphaned():
             size = min(RAM_BLOCK, total_bytes - committed)
             block = bytearray(size)
             for offset in range(0, size, PAGE):
@@ -431,7 +472,7 @@ def _ram_worker(total_bytes, stop, progress):
     # Keep touching it: idle pages are swap candidates, and a test whose memory
     # has been paged out is no longer testing memory.
     index = 0
-    while not stop.is_set():
+    while not stop.is_set() and not orphaned():
         if blocks:
             block = blocks[index % len(blocks)]
             for offset in range(0, len(block), PAGE * 16):
@@ -484,6 +525,7 @@ class StressSession:
         self._cpus = []
         self._notes = []
         self._vram_baseline = None
+        self._gpu_reader = None
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -538,6 +580,9 @@ class StressSession:
         from .stressgpu import gpu_worker
 
         self._vram_baseline = self.gpu.vram_used()
+        if self.gpu.nvidia_index is not None:
+            self._gpu_reader = GpuReader(self.gpu)
+            self._gpu_reader.start()
         self._gpu_state = ctx.Array("i", [0, 0, 0])   # started, vram_mb, failed
         proc = ctx.Process(
             target=gpu_worker,
@@ -550,6 +595,17 @@ class StressSession:
                  self.config.gpu_mode, self.config.gpu_percent,
                  self.config.vram_bytes)
 
+    def halt(self):
+        """Tell every load to end, without waiting for it to.
+
+        All this does is set the flag the workers watch, so it may be called
+        from any thread: the temperature limit calls it from the thread the
+        readings arrive on. stop() still has to follow, to see them gone.
+        """
+        flag = self._stop
+        if flag is not None:
+            flag.set()
+
     def stop(self):
         """End every load and wait for the processes to actually be gone.
 
@@ -559,6 +615,9 @@ class StressSession:
         """
         if self._stop is not None:
             self._stop.set()
+        if self._gpu_reader is not None:
+            self._gpu_reader.stop()
+            self._gpu_reader = None
 
         for proc in self._procs:
             try:
@@ -600,8 +659,11 @@ class StressSession:
         vram_requested = 0
 
         if self.config.gpu_enabled and self.gpu is not None:
-            gpu_measured = self.gpu.busy_percent()
-            vram_used = self.gpu.vram_used()
+            if self._gpu_reader is not None:
+                gpu_measured, vram_used = self._gpu_reader.last()
+            else:
+                gpu_measured = self.gpu.busy_percent()
+                vram_used = self.gpu.vram_used()
             vram_requested = self.config.vram_bytes
             if self._gpu_state is not None:
                 if self._gpu_state[2]:
@@ -631,6 +693,167 @@ class StressSession:
             vram_used=vram_used,
             notes=notes,
         )
+
+
+class GpuReader:
+    """A card's load and memory, read on a thread of its own.
+
+    For the cards whose numbers come from a command (nvidia-smi) rather
+    than from a file: each reading starts a program and waits for it, up to
+    five seconds when the driver is slow to answer, and the window asked
+    for two of them every second from the thread that paints it.
+    """
+
+    INTERVAL = 1.0
+
+    def __init__(self, gpu, interval=INTERVAL):
+        self._gpu = gpu
+        self._interval = interval
+        self._last = (None, None)
+        self._done = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop,
+                                            name="stress-gpu-read",
+                                            daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._done.set()
+
+    def read(self):
+        self._last = (self._gpu.busy_percent(), self._gpu.vram_used())
+
+    def _loop(self):
+        while not self._done.is_set():
+            try:
+                self.read()
+            except Exception:
+                log.exception("Stress: could not read the graphics card")
+            self._done.wait(self._interval)
+
+    def last(self):
+        """(busy percent, memory used) as last read; None for what has not
+        been read yet or cannot be."""
+        return self._last
+
+
+class LimitGuard:
+    """The temperature limit of a running test.
+
+    Kept away from the window on purpose. The limit used to be checked by
+    the thread that paints the window, and that thread can be held up for
+    minutes by something else the application is doing; all that time the
+    test ran on with the limit shown as armed and nobody looking. Here the
+    readings are judged on the thread they arrive on, and a thread of the
+    guard's own notices when they stop arriving. Tripping only sets the flag
+    the workers watch, which is safe from any thread; the window finds
+    `tripped` set when it next looks and says why the test ended.
+
+    `timeout`: seconds without readings before an armed limit counts as
+    blind - a number, or a function giving one.
+    """
+
+    LIMIT = "limit"
+    SILENT = "silent"
+
+    def __init__(self, timeout=10.0, clock=time.monotonic, tick=1.0):
+        self._timeout = timeout
+        self._clock = clock
+        self._tick = tick
+        self._lock = threading.Lock()
+        self._halt = None
+        self._limit = None
+        self._fed = None
+        self._done = None
+        #: None, or why the test was ended: (LIMIT, label, celsius, limit)
+        #: or (SILENT, seconds, limit).
+        self.tripped = None
+
+    def arm(self, halt, limit):
+        """Watch a test that `halt()` ends. `limit`: degrees Celsius, or
+        None when the user chose to be warned only."""
+        self.disarm()
+        done = threading.Event()
+        with self._lock:
+            self._halt, self._limit = halt, limit
+            self._fed = self._clock()
+            self._done = done
+            self.tripped = None
+        threading.Thread(target=self._watch, args=(done,),
+                         name="stress-limit", daemon=True).start()
+
+    def disarm(self):
+        with self._lock:
+            self._halt = None
+            done, self._done = self._done, None
+        if done is not None:
+            done.set()
+
+    def set_limit(self, limit):
+        with self._lock:
+            self._limit = limit
+
+    @property
+    def armed(self):
+        return self._halt is not None
+
+    def fed_at(self, when):
+        """Say when the last readings arrived; for the tests."""
+        with self._lock:
+            self._fed = when
+
+    def feed(self, temperatures):
+        """New readings: {anything: (label, celsius)}. From any thread."""
+        if not temperatures:
+            return
+        with self._lock:
+            if self._halt is None or self.tripped is not None:
+                return
+            self._fed = self._clock()
+            limit = self._limit
+            if limit is None:
+                return
+            over = [(label, value) for label, value in temperatures.values()
+                    if value >= limit]
+            if not over:
+                return
+            label, value = max(over, key=lambda pair: pair[1])
+            self._trip((self.LIMIT, label, value, limit))
+        log.warning("Stress test stopped: %s at %.1f C (limit %d)",
+                    label, value, limit)
+
+    def check(self):
+        """End the test if the limit has gone blind. From any thread.
+
+        Only when stopping by itself was chosen: that choice is the reason
+        for trusting the test unattended, and it is worth nothing once
+        readings stop arriving. Whoever chose to be warned only is watching
+        it themselves.
+        """
+        with self._lock:
+            if self._halt is None or self.tripped is not None \
+                    or self._limit is None or self._fed is None:
+                return
+            timeout = self._timeout() if callable(self._timeout) \
+                else self._timeout
+            if self._clock() - self._fed < timeout:
+                return
+            self._trip((self.SILENT, timeout, self._limit))
+        log.warning("Stress test stopped: sensor readings stopped arriving")
+
+    def _trip(self, why):
+        self.tripped = why
+        try:
+            self._halt()
+        except Exception:
+            log.exception("Stress: the limit could not stop the test")
+
+    def _watch(self, done):
+        while not done.wait(self._tick):
+            self.check()
 
 
 def _spawn_is_safer():

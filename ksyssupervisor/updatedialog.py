@@ -63,8 +63,13 @@ class UpdateManager(QObject):
 
     @property
     def auto_install(self):
+        # Off unless the user turns it on. A release is checked against the
+        # checksums published with it, which shows the download arrived
+        # whole - not who published it. Installing without a look would put
+        # whatever appears on the release page onto this machine at the
+        # next start.
         return (self.can_install
-                and self.settings.value(KEY_AUTO_INSTALL, True, type=bool))
+                and self.settings.value(KEY_AUTO_INSTALL, False, type=bool))
 
     def set_auto_install(self, enabled):
         self.settings.setValue(KEY_AUTO_INSTALL, bool(enabled))

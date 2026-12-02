@@ -27,7 +27,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 
-from . import diskfs, diskops, disks, fatscan, ntfsscan
+from . import diskfs, diskops, disks, fatscan, ntfsscan, udisks
 from .diskfs import INFO, WARNING, Advice
 from .diskops import Plan, describe_target
 
@@ -452,22 +452,120 @@ def load_search(path, work=None):
         raise ValueError("%s is not a search file." % path)
     if data.get("version") != SEARCH_VERSION:
         raise ValueError("%s was made by a different version." % path)
+    items = data.pop("entries", None)
+    if items is None:
+        items = []
+    if not isinstance(items, list) or not _record_ok(data):
+        raise ValueError("%s is not a search file." % path)
+    # A search file can come from anywhere - it is made to be carried to
+    # another computer - so what it says is checked like any other file
+    # someone hands over. Above all the files it names: those get moved,
+    # opened and shown, so only ones in the folders a search itself fills
+    # are taken. Where the user points at the work folder, that is theirs
+    # to say; a folder the file names has to look like one of ours.
     if work:
         data["work"] = work
+        roots = [work]
+    else:
+        roots = [data["work"]] if _is_work_folder(data.get("work")) else []
+    roots += [folder for folder in data.get("recovered") or ()
+              if _is_recovery_folder(folder)]
+    roots = [os.path.realpath(folder) for folder in roots]
     base = data.get("work") or ""
     entries = []
-    for item in data.pop("entries", None) or ():
-        if not isinstance(item, dict):
-            continue
-        fields = {name: item[name] for name in _FIELDS if name in item}
-        if str(fields.get("file", "")).startswith("@work/"):
-            fields["file"] = os.path.join(base, fields["file"][6:]) \
-                if base else ""
-        try:
-            entries.append(Entry(**fields))
-        except TypeError:
-            continue
+    for item in items:
+        entry = _loaded_entry(item, base, roots)
+        if entry is not None:
+            entries.append(entry)
     return data, entries
+
+
+def _record_ok(data):
+    """Whether a search file's own fields are of the kinds this program
+    writes; one that is not was not made by it."""
+    kinds = (("work", str), ("device", str), ("what", str), ("drive", dict),
+             ("scans", list), ("recovered", list), ("created", int))
+    for name, kind in kinds:
+        if name in data and data[name] is not None \
+                and not isinstance(data[name], kind):
+            return False
+    return all(isinstance(folder, str)
+               for folder in data.get("recovered") or ())
+
+
+def _is_work_folder(path):
+    """A Deep Scan's folder, by the mark every one is given when made."""
+    return bool(path) and os.path.isabs(path) and os.path.isfile(
+        os.path.join(path, SESSION_MARK))
+
+
+def _is_recovery_folder(path):
+    """A folder files were recovered into, by the name each is given."""
+    return bool(path) and os.path.isabs(path) and os.path.isdir(path) \
+        and os.path.basename(os.path.normpath(path)).startswith(FOLDER_PREFIX)
+
+
+def _inside(path, roots):
+    real = os.path.realpath(path)
+    return any(real.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def _whole_number(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extents_ok(extents):
+    return isinstance(extents, list) and all(
+        isinstance(e, list) and len(e) == 2
+        and (e[0] is None or (_whole_number(e[0]) and e[0] >= 0))
+        and _whole_number(e[1]) and e[1] > 0 for e in extents)
+
+
+def _loaded_entry(item, base, roots):
+    """An Entry from one item of a search file, or None when the item is
+    not one this program could have written.
+
+    Nothing comes ticked: what to recover is chosen by whoever is looking
+    at the list, not by the file. A file outside the search's own folders
+    is not taken; the entry is still listed, as one not recovered yet.
+    """
+    if not isinstance(item, dict):
+        return None
+    path, source = item.get("path"), item.get("source", DELETED)
+    if not isinstance(path, str) or not path.strip("/") or "\0" in path \
+            or source not in (DELETED, FOUND, LOST):
+        return None
+    size, mtime = item.get("size", 0), item.get("mtime", 0)
+    if not _whole_number(size) or size < 0 or not _whole_number(mtime):
+        return None
+    texts = {}
+    for name in ("device", "inode", "file", "inline", "detail"):
+        texts[name] = item.get(name, "")
+        if not isinstance(texts[name], str):
+            return None
+    extents = item.get("extents")
+    if extents is not None and not _extents_ok(extents):
+        return None
+    try:
+        bytes.fromhex(texts["inline"])
+    except ValueError:
+        return None
+    status = item.get("status", UNKNOWN)
+    if status not in STATUS_TITLES:
+        status = UNKNOWN
+    file = texts["file"]
+    if file.startswith("@work/"):
+        file = os.path.join(base, file[6:]) if base else ""
+    if file and not (os.path.isabs(file) and _inside(file, roots)):
+        file = ""
+    if not file:
+        # Its state was that of a file not at hand any more.
+        status, texts["detail"] = UNKNOWN, ""
+    return Entry(path=path, size=size, mtime=mtime, source=source,
+                 device=texts["device"], inode=texts["inode"], file=file,
+                 reallocated=item.get("reallocated") is True,
+                 extents=extents, inline=texts["inline"], status=status,
+                 detail=texts["detail"], chosen=False)
 
 
 def missing_found(entries):
@@ -477,10 +575,38 @@ def missing_found(entries):
                and (not e.file or not os.path.exists(e.file)))
 
 
+#: On the recovery stick: the folder on the stick itself where searches
+#: are kept, beside the helper's own records and the logs.
+STICK_SEARCHES = os.path.join(disks.STICK_MOUNT, "KSysSupervisor",
+                              "searches")
+
+
+def stick_place(ismount=os.path.ismount):
+    """Where searches are kept on the recovery stick, or None when the
+    stick could not be mounted. Its system runs from memory: the home
+    folder there is gone at the next start, and a search kept in it with
+    it."""
+    return STICK_SEARCHES if ismount(disks.STICK_MOUNT) else None
+
+
 def searches_folder():
+    if udisks.on_stick():
+        place = stick_place()
+        if place is not None:
+            return place
     base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
         "~/.local/share")
     return os.path.join(base, "KSysSupervisor", "Searches")
+
+
+def unkept_reason(disk=None):
+    """Why a search is not kept by itself, in a sentence."""
+    if udisks.on_stick() and stick_place() is None:
+        return ("The search is not kept by itself: the stick it would be "
+                "kept on is not mounted, and this system forgets everything "
+                "when it is switched off. Use Save Search to keep it.")
+    return ("The search is not kept by itself: the place it would go is "
+            "on the drive searched. Use Save Search to keep it.")
 
 
 def search_name(record):
@@ -493,7 +619,10 @@ def search_name(record):
 
 def autosave_place(record, disk):
     """Where a search is kept by itself, or None when that place is on the
-    drive searched - writing there could overwrite what is sought."""
+    drive searched - writing there could overwrite what is sought - or,
+    on the recovery stick, when there is no place that outlasts a restart."""
+    if udisks.on_stick() and stick_place() is None:
+        return None
     folder = searches_folder()
     probe = folder
     while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
@@ -646,12 +775,20 @@ def _png(handle, size):
             return DAMAGED, ("Cut short after %d of %d bytes: the top of "
                              "the picture may show." % (place, size))
         length, kind = struct.unpack(">I4s", head)
-        data = handle.read(min(length, size))
+        # In pieces: a part says how long it is, and a damaged one can say
+        # anything up to the size of the file.
+        check, left = zlib.crc32(kind), length
+        while left > 0:
+            data = handle.read(min(left, 1024 * 1024))
+            if not data:
+                break
+            check = zlib.crc32(data, check)
+            left -= len(data)
         crc = handle.read(4)
-        if len(data) < length or len(crc) < 4:
+        if left > 0 or len(crc) < 4:
             return DAMAGED, ("Cut short after %d of %d bytes: the top of "
                              "the picture may show." % (place, size))
-        if zlib.crc32(kind + data) != struct.unpack(">I", crc)[0]:
+        if check != struct.unpack(">I", crc)[0]:
             return DAMAGED, ("Part of it has been overwritten (%d bytes "
                              "in)." % place)
         place += 12 + length

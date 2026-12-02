@@ -22,7 +22,7 @@ from PyQt6.QtGui import QActionGroup, QIcon, QDesktopServices, QPalette
 from . import APP_NAME, APP_VERSION, display, log, log_file_path
 from .widgets import (THEME_EVENTS, TOOL_COLOURS, Backdrop, KeepOpenMenu,
                       Menu, explain, repolish, run_blocking)
-from . import fanctl, hwmon, installation
+from . import edition, fanctl, hwmon, installation
 from .display import TileBuilder
 from .geometry import fit_on_screen, screen_limits
 from .icons import fan_icon
@@ -422,6 +422,19 @@ class KSysSupervisor(QMainWindow):
                 "clone or resize the drive a system runs from.",
                 TOOL_COLOURS["disks"])
 
+        self.markdown_action = None
+        if edition.has_markdown():
+            self.markdown_action = tools_menu.addAction(
+                QIcon.fromTheme("text-markdown",
+                                QIcon.fromTheme("text-x-generic")),
+                "Markdown Viewer...")
+            self.markdown_action.triggered.connect(self.show_markdown_viewer)
+            explain(self.markdown_action, "Markdown Viewer",
+                    "Read Markdown notes as they are meant to look - "
+                    "Obsidian callouts, links, tasks, math and diagrams "
+                    "included - and edit them with a live preview.",
+                    TOOL_COLOURS["markdown"])
+
         self.graph_action = tools_menu.addAction(
             QIcon.fromTheme("office-chart-line",
                             QIcon.fromTheme("utilities-system-monitor")),
@@ -476,8 +489,9 @@ class KSysSupervisor(QMainWindow):
         self.auto_update_action.toggled.connect(self.updates.set_auto_install)
         explain(self.auto_update_action, "Install Automatically",
                 "When the startup check finds a new release, install it and "
-                "restart without asking first. A system-wide installation "
-                "still asks for your password."
+                "restart without asking first. Off, you are shown what is "
+                "new and asked. A system-wide installation always asks for "
+                "your password."
                 if self.updates.can_install else
                 "Not available when running from a source folder: update it "
                 "with git or download the release.")
@@ -495,8 +509,13 @@ class KSysSupervisor(QMainWindow):
             "Sensors shown : %d" % self._sensor_count,
             "Log file      : %s" % log_file_path(),
             "Installation  : %s" % installation.kind(),
-            "",
+            "Edition       : %s" % edition.label(),
         ]
+        if edition.has_markdown():
+            lines.append("Markdown      : %s" % (
+                "Qt WebEngine found (diagrams and math)" if edition.engine_found()
+                else "rich text only (no Qt WebEngine)"))
+        lines.append("")
 
         if self.dep_missing:
             lines.append("Missing system utilities:")
@@ -575,8 +594,7 @@ class KSysSupervisor(QMainWindow):
             # the window is fed from this worker rather than reading sysfs
             # again on its own.
             if self._worker is not None:
-                self._worker.sample_ready.connect(
-                    self._stress_window.take_sample)
+                self._feed_stress_window()
         self._stress_window.show()
         self._stress_window.raise_()
         self._stress_window.activateWindow()
@@ -597,6 +615,11 @@ class KSysSupervisor(QMainWindow):
         self._disk_window.show()
         self._disk_window.raise_()
         self._disk_window.activateWindow()
+
+    def show_markdown_viewer(self):
+        """Open a Markdown viewer window; it asks for a note itself."""
+        from .mdwindow import open_window
+        open_window(settings=self.settings)
 
     def make_recovery_stick(self):
         """The Disk Utility, with the recovery stick's dialog open in it."""
@@ -1054,11 +1077,20 @@ class KSysSupervisor(QMainWindow):
         # A worker that is replaced must not leave the stress window blind: its
         # temperature limit is only a safeguard while readings keep arriving.
         if self._stress_window is not None and not self._stress_window.is_finished():
-            self._worker.sample_ready.connect(self._stress_window.take_sample)
+            self._feed_stress_window()
         self._worker.failed.connect(self._on_read_failure)
         self.interval_requested.connect(self._worker.set_interval)
         self._thread.finished.connect(self._worker.deleteLater)
         self._thread.start()
+
+    def _feed_stress_window(self):
+        """Readings to the stress window, twice over: queued to its own
+        thread for what it shows, and directly - on the worker's thread -
+        for its temperature limit, which has to hold while this thread is
+        kept busy."""
+        self._worker.sample_ready.connect(self._stress_window.take_sample)
+        self._worker.sample_ready.connect(
+            self._stress_window.feed_guard, Qt.ConnectionType.DirectConnection)
 
     def _stop_worker(self, kill_commands=False):
         """Stop the sensor thread without ever outliving it.

@@ -141,6 +141,8 @@ SYSTEM_PATHS=(
     "/usr/local/lib/ksyssupervisor"
     # The disk utility's entry in the drives' right-click menu.
     "/usr/share/solid/actions/ksyssupervisor_diskutility.desktop"
+    # The Markdown viewer's "Open With" entry.
+    "/usr/share/applications/ksyssupervisor-markdown.desktop"
     # The pre-release name. Listed so a plain uninstall cannot leave a root-owned
     # helper behind - still authorised by its own polkit action - just because
     # it predates the rename.
@@ -177,6 +179,8 @@ USER_PATHS=(
     # The disk utility's entry in the drives' right-click menu, whether
     # install.sh wrote it or the application did for an AppImage.
     "$DATA_HOME/solid/actions/ksyssupervisor_diskutility.desktop"
+    # The Markdown viewer's "Open With" entry, likewise from either.
+    "$DATA_HOME/applications/ksyssupervisor-markdown.desktop"
 )
 
 anything_present() {
@@ -253,6 +257,22 @@ check_manual_fans() {
 # ---- removal ----------------------------------------------------------------
 
 uninstall_user() {
+    # Root removing another user's files does it as that user. Everything
+    # above the file names is the user's to arrange - ~/.local/share may be a
+    # link to anywhere - and root following it would delete, with root's
+    # rights, wherever it leads; the caches rebuilt afterwards would be left
+    # owned by root in the user's folders.
+    if [ "$(id -u)" -eq 0 ] && [ "$TARGET_USER" != "root" ] \
+            && command -v runuser >/dev/null 2>&1; then
+        local flags=(--user)
+        [ "$PURGE" -eq 1 ] && flags+=(--purge)
+        [ "$DRY_RUN" -eq 1 ] && flags+=(--dry-run)
+        runuser -u "$TARGET_USER" -- env -i HOME="$USER_HOME" PATH="$PATH" \
+            bash "$(realpath "$0")" "${flags[@]}" </dev/null \
+            || FAILURES+=("${TARGET_USER}'s files")
+        return 0
+    fi
+
     info "Removing ${TARGET_USER}'s KSysSupervisor files (in $USER_HOME)..."
     local path
     for path in "${USER_PATHS[@]}"; do drop "$path"; done
@@ -339,16 +359,18 @@ if [ "$MODE" = "auto" ]; then
         info "A system-wide installation is present; it needs root to remove."
         if command -v sudo >/dev/null 2>&1; then
             echo
-            if sudo -- "$(realpath "$0")" --system ${PURGE:+}; then
-                refresh_kde_cache
-                exit 0
+            if ! sudo -- "$(realpath "$0")" --system; then
+                error "The system-wide removal did not complete."
+                exit 1
             fi
-            error "The system-wide removal did not complete."
+            # Done by the root copy; what is left to do here is to check -
+            # this user's files as much as the system's - before saying so.
+            HAVE_SYSTEM=0
+        else
+            error "Cannot remove the system-wide installation: no sudo available."
+            echo "    Run this as root:  ./uninstall.sh --system"
             exit 1
         fi
-        error "Cannot remove the system-wide installation: no sudo available."
-        echo "    Run this as root:  ./uninstall.sh --system"
-        exit 1
     fi
 
     [ "$HAVE_SYSTEM" -eq 1 ] && { uninstall_system || exit 1; }

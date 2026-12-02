@@ -1,0 +1,12 @@
+# Qt WebEngine for the Markdown viewer's diagrams and math, in the
+# "markdown-engine" edition. Pinned as one set: the WebEngine libraries must
+# come from the same Qt release as PyQt6's own, or they fail to load. Bump all
+# four together, to versions that exist for each.
+#
+# make-release.sh appends these lines to that edition's requirements.txt. The
+# AppImages take the same versions from requirements-appimage*.txt, where
+# each is pinned by checksum as well: keep the two in step.
+PyQt6==6.11.0
+PyQt6-Qt6==6.11.2
+PyQt6-WebEngine==6.11.0
+PyQt6-WebEngine-Qt6==6.11.2

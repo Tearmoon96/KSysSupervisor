@@ -26,13 +26,24 @@ def ensure_dependencies():
 
 
 def install_excepthook():
-    """Report uncaught exceptions instead of letting the app die silently."""
+    """Report uncaught exceptions instead of letting the app die silently.
+
+    One message at a time. The message box runs the event loop while it is
+    open, so an error raised from a timer came round again every second and
+    put a new box on top of the last, without end. While one is showing,
+    further errors go to the log only - where the box says the report is.
+    """
+    showing = []
+
     def handler(exc_type, exc, tb):
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc, tb)
             return
         detail = "".join(traceback.format_exception(exc_type, exc, tb))
         log.critical("Unhandled exception:\n%s", detail)
+        if showing:
+            return
+        showing.append(True)
         try:
             from PyQt6.QtWidgets import QMessageBox
             QMessageBox.critical(
@@ -41,8 +52,11 @@ def install_excepthook():
                 % (log_file_path(), detail))
         except Exception:
             emergency_notify("Unexpected error", detail)
+        finally:
+            showing.clear()
 
     sys.excepthook = handler
+    return handler
 
 
 def parse_args(argv):
@@ -68,6 +82,10 @@ def parse_args(argv):
                         metavar="DEVICE",
                         help="open the Disk Utility on its own, optionally "
                              "on a drive or volume such as /dev/sdb1")
+    parser.add_argument("--markdown", nargs="*", default=None,
+                        metavar="FILE",
+                        help="open the Markdown viewer on its own, on "
+                             "these notes (editions with the viewer only)")
     parser.add_argument("--rescue", action="store_true",
                         help="the recovery stick's full-screen Disk "
                              "Utility (only works on the stick)")
@@ -125,6 +143,15 @@ def main(argv=None):
     QApplication.setApplicationVersion(APP_VERSION)
     QApplication.setDesktopFileName("ksyssupervisor")
 
+    from . import edition
+    if edition.has_markdown():
+        # The Markdown viewer's web engine is imported only when a viewer
+        # opens, long after the QApplication exists; PyQt6 allows that only
+        # when this is set before it. Harmless to everything else.
+        from PyQt6.QtCore import QCoreApplication, Qt
+        QCoreApplication.setAttribute(
+            Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+
     try:
         app = QApplication([sys.argv[0]] + qt_args)
     except Exception as exc:
@@ -164,7 +191,36 @@ def main(argv=None):
     except Exception:
         log.exception("Could not check the disk utility's right-click entry")
 
-    if args.disk_utility is None:
+    if edition.has_markdown():
+        try:
+            # The same for the Markdown viewer's "Open With" entry.
+            from . import mdentry
+            mdentry.refresh()
+        except Exception:
+            log.exception("Could not check the Markdown viewer's entry")
+
+    if args.markdown is not None:
+        if not edition.has_markdown():
+            emergency_notify("No Markdown viewer",
+                             "This edition of %s does not include the Markdown "
+                             "viewer." % APP_NAME)
+            return EXIT_GUI_INIT_FAILED
+        # The viewer by itself, as "Open With" starts it: one window per
+        # note, and the application ends when the last one is closed.
+        try:
+            from .mdwindow import open_window
+            for path in args.markdown or [None]:
+                open_window(path)
+        except Exception as exc:
+            log.critical("The Markdown viewer could not be built", exc_info=True)
+            QMessageBox.critical(
+                None, "%s - startup failed" % APP_NAME,
+                "The Markdown viewer could not be opened.\n\n%s\n\n"
+                "Details were written to:\n%s" % (exc, log_file_path()))
+            return EXIT_GUI_INIT_FAILED
+        return app.exec()
+
+    if args.disk_utility is None and args.markdown is None:
         try:
             # Drive health for the sensor list, and a warning when a drive's
             # verdict gets worse. Collected on its own thread.

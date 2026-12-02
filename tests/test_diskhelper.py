@@ -75,7 +75,7 @@ class Tools:
         return code
 
     def stream(self, argv, on_line, should_stop, timeout=None, cwd=None,
-               env=None, stdout=None, on_partial=None):
+               env=None, stdout=None, on_partial=None, pass_fds=()):
         """A tool that runs for a while: its lines, then its exit status.
 
         Lines given as ("partial", text) are ones the tool redraws in place,
@@ -92,7 +92,7 @@ class Tools:
                     on_line(line)
             return code, False
         self.calls.append((name, args, None))
-        self.options = {"cwd": cwd, "env": env}
+        self.options = {"cwd": cwd, "env": env, "pass_fds": tuple(pass_fds)}
         if stdout is not None and name in self.writes:
             data = self.writes[name]
             if isinstance(data, dict):

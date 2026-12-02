@@ -1,0 +1,4 @@
+# Added to requirements-appimage.txt for the markdown-engine AppImage: Qt
+# WebEngine, from the same Qt release as PyQt6-Qt6 there.
+PyQt6-WebEngine==6.11.0 --hash=sha256:a9c07d18ab6aa4be95dea5bdbced2690cf0659637634e960bd5cf90c9aa5bc1b
+PyQt6-WebEngine-Qt6==6.11.2 --hash=sha256:764891ae20e81828ed8ba0dc153daffca10f8060c9a9b0303a7d407e3e72ce9b

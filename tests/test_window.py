@@ -103,6 +103,56 @@ class LayoutTest(WindowTestCase):
         self.assertGreaterEqual(grown, 500)
 
 
+class StressFeedTest(WindowTestCase):
+    def test_the_limit_gets_its_readings_on_the_workers_thread(self):
+        """The stress window's limit is fed directly, on the thread the
+        readings are made on; what it shows comes round to this thread in
+        its own time. Fed only that second way, the limit waited for
+        whatever was keeping this thread busy."""
+        import threading
+        from PyQt6.QtCore import QObject, pyqtSignal
+
+        class Worker(QObject):
+            sample_ready = pyqtSignal(object)
+            failed = pyqtSignal(str)
+
+        class StressWindow:
+            def __init__(self):
+                self.guarded, self.shown = [], []
+
+            def is_finished(self):
+                return False
+
+            def feed_guard(self, sample):
+                self.guarded.append(threading.get_ident())
+
+            def take_sample(self, sample):
+                self.shown.append(threading.get_ident())
+
+        window = self.window()
+        window._stop_worker()
+        worker, stress_window = Worker(), StressWindow()
+        window._worker, window._stress_window = worker, stress_window
+        self.addCleanup(setattr, window, "_stress_window", None)
+        self.addCleanup(setattr, window, "_worker", None)
+        window._feed_stress_window()
+
+        seen = []
+
+        def emit():
+            seen.append(threading.get_ident())
+            worker.sample_ready.emit(sample(95.0))
+
+        thread = threading.Thread(target=emit)
+        thread.start()
+        thread.join()
+        # At once, there; and nothing here until this thread gets to it.
+        self.assertEqual(stress_window.guarded, seen)
+        self.assertEqual(stress_window.shown, [])
+        self.app.processEvents()
+        self.assertEqual(stress_window.shown, [threading.get_ident()])
+
+
 class LayoutNamesTest(WindowTestCase):
     def test_the_menu_offers_the_two_layouts(self):
         window = self.window()
@@ -315,6 +365,15 @@ class UpdateMenuTest(WindowTestCase):
             window.updates.startup()
         check.assert_not_called()
 
+    def test_installing_by_itself_is_off_until_turned_on(self):
+        from ksyssupervisor import installation
+        from ksyssupervisor.updatedialog import UpdateManager
+        window = self.window()
+        self.assertFalse(window.auto_update_action.isChecked())
+        manager = UpdateManager(window, self.settings,
+                                install_kind=installation.USER)
+        self.assertFalse(manager.auto_install)
+
     def test_a_found_release_is_installed_when_automatic(self):
         from unittest import mock
         from ksyssupervisor import installation
@@ -322,6 +381,7 @@ class UpdateMenuTest(WindowTestCase):
         window = self.window()
         manager = UpdateManager(window, self.settings,
                                 install_kind=installation.USER)
+        manager.set_auto_install(True)
         with mock.patch.object(manager, "install") as install, \
                 mock.patch.object(manager, "offer") as offer:
             manager._background_result(self._release(), None)

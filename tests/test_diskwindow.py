@@ -494,8 +494,16 @@ class EntryFileTest(unittest.TestCase):
     def test_a_path_with_spaces_is_quoted_as_one_word(self):
         from ksyssupervisor import diskentry
         text = diskentry.render(["/home/me/My Apps/K$ys 100%.AppImage"])
-        self.assertIn('Exec="/home/me/My Apps/K\\$ys 100%%.AppImage" '
+        # The backslash before the dollar sign is written twice: a key's
+        # value is unescaped once before the Exec rules read it.
+        self.assertIn('Exec="/home/me/My Apps/K\\\\$ys 100%%.AppImage" '
                       '--disk-utility=%d', text)
+
+    def test_a_path_that_cannot_be_written_is_refused(self):
+        from ksyssupervisor import diskentry
+        with self.assertRaises(OSError):
+            diskentry.quote("/home/me/a\nExec=evil")
+        self.assertEqual(diskentry.quote('/a"b\\c`d'), '"/a\\\\"b\\\\\\\\c\\\\`d"')
 
     def test_only_an_appimage_follows_its_own_renaming(self):
         """A checkout started once must not take the installed copy's entry

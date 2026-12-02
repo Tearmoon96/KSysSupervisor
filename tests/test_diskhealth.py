@@ -287,6 +287,58 @@ class UDisksTest(unittest.TestCase):
                          "/run/media/user/My Stick")
 
 
+class StickMountTest(unittest.TestCase):
+    """Mounting on the recovery stick, where there is no disk service."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.dir, True)
+        patcher = mock.patch.object(udisks, "STICK_MOUNTS",
+                                    os.path.join(self.dir, "mnt"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.makedirs(udisks.STICK_MOUNTS)
+        self.label = ""
+        self.calls = []
+
+    def run_tool(self, argv, _timeout=None):
+        self.calls.append(argv)
+        if argv[0] == "blkid":
+            return 0, self.label + "\n", ""
+        return 0, "", ""
+
+    def test_a_volume_is_mounted_under_its_label(self):
+        self.label = "Holiday photos"
+        point = udisks._stick_mount("/dev/sdb1", self.run_tool)
+        self.assertEqual(point, os.path.join(udisks.STICK_MOUNTS,
+                                             "Holiday_photos"))
+        self.assertTrue(os.path.isdir(point))
+
+    def test_nothing_on_it_counts_as_a_program_or_device_of_ours(self):
+        udisks._stick_mount("/dev/sdb1", self.run_tool)
+        mount = self.calls[-1]
+        self.assertEqual(mount[0], "mount")
+        options = mount[mount.index("-o") + 1].split(",")
+        self.assertIn("nosuid", options)
+        self.assertIn("nodev", options)
+
+    def test_a_label_of_dots_is_no_name(self):
+        """Labelled ".", a volume was mounted on the folder that holds
+        every mount point - and the next one mounted was given a folder
+        made on it."""
+        for label in (".", "..", "...", " . ", "./.."):
+            self.label = label
+            point = udisks._stick_mount("/dev/sdb1", self.run_tool)
+            self.assertEqual(os.path.dirname(point), udisks.STICK_MOUNTS,
+                             label)
+            self.assertNotIn(os.path.basename(point), ("", ".", ".."), label)
+            self.assertFalse(os.path.basename(point).startswith("."), label)
+            os.rmdir(point)
+        self.label = ".Trash"
+        self.assertEqual(os.path.basename(udisks._stick_mount(
+            "/dev/sdb1", self.run_tool)), "Trash")
+
+
 class AgeTest(unittest.TestCase):
     def test_a_reading_says_how_old_it_is(self):
         now = 1_000_000
@@ -428,20 +480,24 @@ class AvailabilityTest(unittest.TestCase):
         seen = {}
 
         def fake_pkexec(command):
-            with open(command[-1]) as handle:
-                seen["script"] = handle.read()
-            seen["files"] = sorted(os.listdir(os.path.dirname(command[-1])))
+            seen["args"] = command[5:]
+            stage = os.path.dirname(command[5])
+            seen["files"] = sorted(os.listdir(stage))
+            with open(os.path.join(stage, "policy-disk")) as handle:
+                seen["policy"] = handle.read()
             return 0, ""
 
         ok, _message = diskctl.install_bundled_helper(runner=fake_pkexec)
         self.assertTrue(ok)
         from ksyssupervisor import fanctl
-        self.assertIn(diskctl.HELPER_INSTALL_PATH, seen["script"])
-        self.assertIn(fanctl.HELPER_INSTALL_PATH, seen["script"])
-        self.assertIn("org.ksyssupervisor.diskmanager.policy", seen["script"])
-        self.assertEqual(seen["script"].count("install -Dm755 -o root -g root"),
-                         2)
-        self.assertEqual(seen["files"], ["helper", "helper-disk", "install.sh",
+        destinations = seen["args"][2::4]
+        self.assertIn(diskctl.HELPER_INSTALL_PATH, destinations)
+        self.assertIn(fanctl.HELPER_INSTALL_PATH, destinations)
+        self.assertTrue(any(d.endswith("org.ksyssupervisor.diskmanager.policy")
+                            for d in destinations))
+        self.assertEqual(seen["args"][3::4], ["755", "644", "755", "644"])
+        self.assertIn(diskctl.HELPER_INSTALL_PATH, seen["policy"])
+        self.assertEqual(seen["files"], ["helper", "helper-disk",
                                          "policy", "policy-disk"])
 
 

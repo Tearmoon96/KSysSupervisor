@@ -1,0 +1,19 @@
+[Desktop Entry]
+# Puts "KSysSupervisor Markdown Viewer" in the file manager's "Open With"
+# list for Markdown files. @EXEC@ is replaced by the command that starts the
+# installed copy. Never made the default by itself: the viewer's Help menu
+# does that, when asked.
+Type=Application
+Name=KSysSupervisor Markdown Viewer
+Name[it]=Visualizzatore Markdown di KSysSupervisor
+GenericName=Markdown Viewer
+Comment=Read and edit Markdown notes, with a live preview
+Exec=@EXEC@ --markdown %F
+Icon=ksyssupervisor
+Terminal=false
+NoDisplay=false
+MimeType=text/markdown;text/x-markdown;
+Categories=Office;Viewer;TextEditor;Qt;
+Keywords=markdown;md;notes;obsidian;viewer;preview;
+StartupNotify=true
+StartupWMClass=ksyssupervisor

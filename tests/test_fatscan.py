@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -279,6 +280,67 @@ class ExfatTest(unittest.TestCase):
                  for n, _e, x, _k in fatscan.files(runs, 64 * MIB)}
         self.assertIsNone(found["huge.bin"])
         self.assertEqual(found["c.txt"], [[self.place(51), 10]])
+
+
+class ManyFoldersTest(unittest.TestCase):
+    """The vote for a layout keeps a few proposals at hand, however many
+    folders were found: written down in full first, the proposals of a
+    drive with a hundred thousand folders took all the memory there was."""
+
+    CLUSTER = 32768
+    BASE = 4 * MIB
+
+    def folders(self, count):
+        """A chain of folders, each naming the next, as exfat_layout is
+        given them: (place, entries, whether it is a top folder). Spread
+        unevenly, as folders are: evenly spaced ones fit several cluster
+        sizes equally well."""
+        import random
+        spread = random.Random(7)
+        clusters = [10]
+        for _n in range(count):
+            clusters.append(clusters[-1] + spread.randint(1, 40))
+        return [(self.BASE + (clusters[n] - 2) * self.CLUSTER,
+                 [{"name": "f%d" % n, "is_dir": True,
+                   "cluster": clusters[n + 1]}], False)
+                for n in range(count)]
+
+    def test_the_right_layout_wins_with_little_kept(self):
+        folders = self.folders(300)
+        kept = []
+        real = fatscan._vote_layouts
+
+        def watched(sample, places, found):
+            with mock.patch.object(fatscan, "KEPT", 16):
+                shortlist = real(sample, places, found)
+            kept.append(len(shortlist))
+            return shortlist
+
+        with mock.patch.object(fatscan, "_vote_layouts", watched):
+            self.assertEqual(fatscan.exfat_layout(folders),
+                             (self.CLUSTER, self.BASE))
+        self.assertLessEqual(kept[0], fatscan.SHORTLIST)
+
+    def test_only_the_best_proposals_are_kept_while_voting(self):
+        import tracemalloc
+        folders = self.folders(400)
+        tracemalloc.start()
+        try:
+            self.assertEqual(fatscan.exfat_layout(folders),
+                             (self.CLUSTER, self.BASE))
+            _now, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # Every proposal written down came to some 50 MB here.
+        self.assertLess(peak, 8 * MIB)
+
+    def test_a_link_to_a_folder_not_found_does_not_spoil_the_vote(self):
+        folders = self.folders(40)
+        # Links that lead nowhere, among them the ones proposals start from.
+        folders[0][1].extend({"name": "gone%d" % n, "is_dir": True,
+                              "cluster": 3 + n} for n in range(5))
+        self.assertEqual(fatscan.exfat_layout(folders),
+                         (self.CLUSTER, self.BASE))
 
 
 class RunsFileTest(unittest.TestCase):

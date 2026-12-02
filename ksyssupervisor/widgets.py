@@ -65,6 +65,7 @@ TOOL_COLOURS = {
     "stress": "#c78a66",    # Stress Test, terracotta
     "graphs": "#7d9be0",    # Live Graphs, periwinkle
     "disks": "#b98ac9",     # Disk Utility, orchid
+    "markdown": "#6fae8a",  # Markdown Viewer, sage
 }
 
 
@@ -720,7 +721,10 @@ def run_blocking(call):
     def run():
         try:
             outcome.append((call(), None))
-        except Exception as exc:        # the loop must not wait forever
+        except BaseException as exc:    # the loop must not wait forever
+            # Everything, a SystemExit included: with nothing handed back
+            # the caller would fail on an empty list instead of on what
+            # went wrong.
             outcome.append((None, exc))
 
     worker = threading.Thread(target=run, name="blocking-call", daemon=True)

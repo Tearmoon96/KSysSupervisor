@@ -1,0 +1,12 @@
+# Exactly what goes into every AppImage, by checksum: pip is run with
+# --require-hashes, so a package that is not the file named here - a new
+# upload under an old version, a substituted download - is refused.
+# For CPython 3.13 on x86_64 (see PY_SERIES in build-appimage.sh).
+#
+# To move to newer versions: change them here and in requirements-engine.txt,
+# download the wheels (pip download --only-binary :all: -r ...), and put in
+# the output of sha256sum for each.
+psutil==7.2.2 --hash=sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9
+PyQt6==6.11.0 --hash=sha256:8555277989fa7d114cb3c3443fd261d566909f7268ceedd41d93a5f02d37ec05
+PyQt6-Qt6==6.11.2 --hash=sha256:da7d747ad917f044d841ff834f17d2c50a0cc5d0e3b16479d8662544207d0567
+PyQt6-sip==13.13.1 --hash=sha256:50b6d3a20076457ac1675a235721947b6fd9493017d36b6ef42397a8f38da0f6
