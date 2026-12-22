@@ -64,7 +64,9 @@ fi
 # The fan-control-only mode installs no application files, so it needs none of
 # these paths and must not announce an installation it is not performing.
 if [ "$INSTALL_MODE" = "fan-control" ]; then
-    :
+    # As below: under a private umask the folder the helpers go in would be
+    # closed to the user, and the application could not see them there.
+    umask 022
 elif [ "$INSTALL_MODE" = "system" ]; then
     [ "$(id -u)" -eq 0 ] || die "A system-wide install needs root: sudo ./install.sh --system"
     # What is installed for everyone has to be readable by everyone. sudo

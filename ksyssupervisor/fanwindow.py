@@ -9,12 +9,12 @@ written live in fanctl.py and, for anything privileged, in the helper.
 """
 
 from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
-from PyQt6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication,
+from PyQt6.QtGui import (QFont, QGuiApplication,
                          QIcon, QPalette)
 from PyQt6.QtWidgets import (QButtonGroup, QFrame, QGridLayout,
                              QHBoxLayout, QInputDialog, QLabel, QMenu,
                              QMessageBox, QPushButton, QRadioButton,
-                             QScrollArea, QSizePolicy, QSlider, QStyle,
+                             QScrollArea, QSlider, QStyle,
                              QVBoxLayout, QWidget)
 
 from . import APP_NAME, fanctl, log

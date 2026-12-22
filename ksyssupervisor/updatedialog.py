@@ -112,7 +112,7 @@ class UpdateManager(QObject):
         if self.settings.value(KEY_SKIP_VERSION, "", type=str) == release.version:
             return
         if self.auto_install:
-            self.install(release, automatic=True)
+            self.install(release)
         else:
             self.offer(release)
 
@@ -184,7 +184,7 @@ class UpdateManager(QObject):
                    "for your password."
         return ""
 
-    def install(self, release, automatic=False):
+    def install(self, release):
         """Download, verify and install `release`, then restart into it."""
         if self._busy or not self.can_install:
             return

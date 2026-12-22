@@ -37,7 +37,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Callable, List, Optional
+from typing import List, Optional
 from urllib.parse import quote
 
 from . import mdhighlight
@@ -1657,7 +1657,6 @@ class Renderer:
         if close < 0:
             return None
         label = text[i + 1:close]
-        start = i - 1 if image else i
         nxt = text[close + 1:close + 2]
         dest = None
         if nxt == "(":

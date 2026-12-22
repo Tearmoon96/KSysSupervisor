@@ -21,7 +21,7 @@ STYLE = "Breeze"
 sys.path[:0] = [ROOT, ROOT + "/tests"]
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtWidgets import (QApplication, QAbstractButton, QLabel, QWidget,
-                             QLineEdit, QComboBox, QToolButton)
+                             QToolButton)
 from PyQt6.QtGui import QFont
 app = QApplication.instance() or QApplication([])
 # Measured as on the desktop: Plasma's font and style, not offscreen's.

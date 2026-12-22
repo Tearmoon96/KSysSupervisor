@@ -33,7 +33,6 @@ from .diskops import Plan, describe_target
 
 SESSION_MARK = "scan.json"
 FOUND_DIR = "found"
-RECOVERED_DIR = "recovered"
 SELECTION_NAME = "selection.json"
 FOLDER_PREFIX = "KSysSupervisor Recovery"
 

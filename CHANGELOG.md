@@ -5,6 +5,38 @@ All notable changes to KSysSupervisor. Versions follow
 on GitHub and ships as an AppImage and as a Python archive with
 `install.sh` / `uninstall.sh` - since the Markdown viewer, in three editions.
 
+## Unreleased
+
+Security, in the disk utility's root helper (updating the app offers to
+update the helper; please do):
+
+- Wiping free space, searching by content and opening an image as a drive
+  looked files up by name, as root, in folders that can belong to a user.
+  Another program running as that user could have used a link there to have
+  root delete, change the owner of, or open files it should not. These now
+  work through files already opened, and PhotoRec runs as you, not as root.
+- Nothing is written when the list of mounted filesystems cannot be read;
+  before, that counted as "nothing is mounted".
+
+Fixed:
+
+- Replacing an existing image kept nothing of the old one if the drive turned
+  out to be in use. The old image now stays until copying really starts.
+- Restoring a lost partition on a drive without a partition table is refused
+  when the drive holds one filesystem, encrypted volume, LVM or RAID as a
+  whole: the new table would have damaged it.
+- A swap partition made smaller was no longer accepted as swap.
+- Rescuing a failing drive did not work from the recovery stick.
+- An interrupted partition move is only finished on the drive it was started
+  on, told apart by its partition table's ID, and not while it is in use.
+- One file that could not be saved no longer ends a whole recovery.
+- A format could be reported as failed although it had worked, when the drive
+  also carried an older signature; and a partition left over from before a
+  new table could be taken for the new one.
+- `install.sh --fan-control` under a private umask left helpers the app could
+  not see. `uninstall.sh` said nothing had been installed after removing it
+  through sudo; `--purge` now also removes the log and the health history.
+
 ## 1.1.0
 
 - Disk Utility (Tools menu): every drive and volume with its filesystem,

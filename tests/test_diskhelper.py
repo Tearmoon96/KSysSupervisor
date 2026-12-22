@@ -10,6 +10,7 @@ which device in which order, and that it stops when a step fails.
 import io
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -1132,6 +1133,40 @@ class LockTest(HelperCase):
         self.helper.op_format(self.request("sdd1"))
 
 
+class UnreadableTablesTest(HelperCase):
+    """"Nothing is mounted" is what allows a drive to be written to, so it
+    has to be known and not guessed."""
+
+    def test_an_unreadable_mount_list_stops_everything(self):
+        self.module.MOUNTINFO = os.path.join(self.root, "gone")
+        self.assertIn("mounted filesystems could not be read",
+                      self.refused(self.request("sdd1")))
+        self.assertEqual(self.destructive(), [])
+
+    def test_a_mount_point_that_is_not_text_does_not_hide_the_others(self):
+        with open(self.tree.mountinfo, "rb") as handle:
+            lines = handle.read()
+        with open(self.tree.mountinfo, "wb") as handle:
+            handle.write(b"99 1 8:99 / /mnt/caf\xe9\x85 rw - ext4 "
+                         + os.fsencode(os.path.join(self.tree.dev, "sdd1"))
+                         + b" rw\n" + lines)
+        self.assertIn("running system",
+                      self.refused(self.request("nvme0n1p2")))
+        self.assertIn(b"/mnt/caf\xe9\x85", [
+            os.fsencode(e["mountpoint"]) for e in self.module.mount_entries()])
+
+
+class StalePartitionTest(HelperCase):
+    def test_the_partition_that_had_the_number_before_is_not_taken(self):
+        self.tree.add_disk("sdy", GIB, diskseq=70)
+        self.tree.add_partition("sdy", "sdy1", 1, 63, 100 * MIB)
+        disk = self.module.Device("sdy")
+        wait = self.helper.wait_for_partition
+        self.assertEqual(wait(disk, 1, timeout=0).name, "sdy1")
+        with self.assertRaises(self.module.Refusal):
+            wait(disk, 1, timeout=0, start=MIB)
+
+
 class ProtocolTest(HelperCase):
     def say(self, message):
         self.out.seek(0)
@@ -1249,6 +1284,27 @@ sys.exit(module.main())
         self.assertIn("running system", reply["error"])
         self.assertTrue(self.ask({"cmd": "bye", "id": 3})["ok"])
         self.assertEqual(self.proc.wait(timeout=10), 0)
+
+    def test_two_requests_in_one_breath_are_both_answered(self):
+        """The second must not wait for a third to be noticed: it can be
+        the cancel."""
+        self.proc.stdin.write('{"cmd": "ping", "id": 1}\n'
+                              '{"cmd": "ping", "id": 2}\n{"cmd": "pi')
+        self.proc.stdin.flush()
+        said = b""
+        while said.count(b"\n") < 2:
+            ready, _, _ = select.select([self.proc.stdout], [], [], 10)
+            self.assertTrue(ready, "only %r came back" % said)
+            said += os.read(self.proc.stdout.fileno(), 4096)
+        self.assertEqual([json.loads(line)["id"] for line
+                          in said.splitlines()], [1, 2])
+        # A line that comes in two halves is one line.
+        self.assertEqual(self.ask_raw('ng", "id": 3}\n')["id"], 3)
+
+    def ask_raw(self, text):
+        self.proc.stdin.write(text)
+        self.proc.stdin.flush()
+        return json.loads(self.proc.stdout.readline())
 
     def test_it_exits_when_the_client_disappears(self):
         self.proc.stdin.close()

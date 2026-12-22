@@ -49,6 +49,7 @@ import select
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -57,7 +58,7 @@ import time
 
 # Raised whenever a request's meaning, or what a reply carries, changes: an
 # older helper must be refused at HELLO rather than half-understood.
-PROTOCOL_VERSION = 15
+PROTOCOL_VERSION = 16
 
 # Module level so the tests can point these at a fixture tree.
 SYS_CLASS_BLOCK = "/sys/class/block"
@@ -72,6 +73,13 @@ RUN_DIR = "/run"
 #: every disk as it was before each edit, and the record of a partition
 #: move in progress.
 STATE_DIR = "/var/lib/ksyssupervisor"
+
+#: The kernel's interface for making a file a drive (linux/loop.h).
+LOOP_CONTROL = "/dev/loop-control"
+LOOP_CTL_GET_FREE = 0x4C82
+LOOP_CONFIGURE = 0x4C0A
+LO_FLAGS_READ_ONLY = 1
+LO_FLAGS_PARTSCAN = 8
 
 #: Where tools are looked for. Fixed rather than inherited: pkexec hands over
 #: a safe PATH of its own, and this is root deciding what to execute.
@@ -267,11 +275,9 @@ EXFAT_TYPES = frozenset((0x81, 0x82, 0x83, 0x85, 0xA0, 0xA1, 0xA2, 0xC0,
                          0xC1, 0x01, 0x02, 0x03, 0x05, 0x20, 0x21, 0x22,
                          0x40, 0x41))
 FOUND_DIR = "found"
-RECOVERED_DIR = "recovered"
+#: Where PhotoRec writes its log: in the folder it is started in.
+PHOTOREC_LOG = "photorec.log"
 SELECTION_NAME = "selection.json"
-#: What PhotoRec is told: the device as one unpartitioned span, every
-#: sector of it, with the file types it looks for by default.
-PHOTOREC_COMMAND = "partition_none,wholespace,search"
 #: The PhotoRec families a search may be limited to - what the application
 #: offers, and nothing a request could slip in beside them.
 PHOTOREC_FAMILIES = frozenset((
@@ -283,7 +289,8 @@ PHOTOREC_FAMILIES = frozenset((
 
 
 def photorec_command(kinds=(), keep_damaged=False, loose=False):
-    """PhotoRec's command: every family it trusts by default, only the ones
+    """PhotoRec's command: the device as one unpartitioned span, every
+    sector of it, for every family it trusts by default, only the ones
     named, or every one it has (`loose`); files that fail its own check
     skipped unless `keep_damaged`."""
     parts = ["partition_none"]
@@ -375,7 +382,6 @@ SMART_TOOLS = {
 
 STOPPED_COPY = ("Stopped. The target holds an incomplete copy and is not "
                 "usable as it is; the source was not changed.")
-IMAGE_SUFFIX_GZ = ".gz"
 
 
 class _Direct:
@@ -644,13 +650,22 @@ def _btrfs_members():
 
 def mount_entries():
     """Everything mounted from a block device, one dict per device and mount
-    point: name, mountpoint, fstype and the set of its mount options."""
+    point: name, mountpoint, fstype, the set of its mount options and the
+    kernel's number for the mount.
+
+    Refuses when the list cannot be read: "nothing is mounted" is what
+    allows a drive to be written to, so it must never be a guess.
+    """
     found = []
     try:
-        with open(MOUNTINFO) as handle:
-            lines = handle.read().splitlines()
-    except OSError:
-        return found
+        # A mount point is any bytes; one that is not UTF-8 must not hide
+        # the others.
+        with open(MOUNTINFO, encoding="utf-8",
+                  errors="surrogateescape") as handle:
+            lines = handle.read().split("\n")
+    except OSError as exc:
+        raise Refusal("The list of mounted filesystems could not be read "
+                      "(%s), so nothing was done." % (exc.strerror or exc))
     btrfs = None
     for line in lines:
         fields = line.split(" ")
@@ -659,6 +674,7 @@ def mount_entries():
             mountpoint = _unescape(fields[4])
             fstype, source = fields[dash + 1], _unescape(fields[dash + 2])
             options = set(fields[5].split(","))
+            number = int(fields[0])
             if len(fields) > dash + 3:
                 options |= set(fields[dash + 3].split(","))
         except (ValueError, IndexError):
@@ -673,7 +689,8 @@ def mount_entries():
             names |= btrfs.get(name, set())
         for each in names:
             found.append({"name": each, "mountpoint": mountpoint,
-                          "fstype": fstype, "options": options})
+                          "fstype": fstype, "options": options,
+                          "id": number})
     return found
 
 
@@ -686,10 +703,14 @@ def swap_devices():
     """Names of the block devices in use as swap."""
     found = set()
     try:
-        with open(SWAPS) as handle:
-            lines = handle.read().splitlines()[1:]
-    except OSError:
-        return found
+        with open(SWAPS, encoding="utf-8",
+                  errors="surrogateescape") as handle:
+            lines = handle.read().split("\n")[1:]
+    except FileNotFoundError:
+        return found                     # a kernel without swap
+    except OSError as exc:
+        raise Refusal("The list of swap areas could not be read (%s), so "
+                      "nothing was done." % (exc.strerror or exc))
     for line in lines:
         parts = line.split()
         if parts:
@@ -842,7 +863,8 @@ def _stream_tool(argv, on_line, should_stop, timeout=None, cwd=None,
     """
     # `stdout`, when given, is a file the tool's output goes straight into;
     # what is followed is then what it says on its error stream.
-    # `pass_fds`: files opened here that the tool reaches as /dev/fd/N.
+    # `pass_fds`: files opened here that the tool reaches as
+    # /proc/self/fd/N.
     proc = subprocess.Popen(
         argv, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if stdout is None else stdout,
@@ -1478,7 +1500,7 @@ class Helper:
         # stop can say truthfully whether anything was lost.
         self.destroying = False
         self.temp_mounts = []
-        self.fill_dirs = []
+        self.fills = []
 
     # ---- talking ----------------------------------------------------------
 
@@ -1545,6 +1567,8 @@ class Helper:
     # ---- tools ------------------------------------------------------------
 
     def need(self, *names):
+        """The path of a tool, by whichever of `names` it is installed
+        under, or a Refusal."""
         path = self.find_tool(*names)
         if path is None:
             raise Refusal("The '%s' command is not installed." % names[0])
@@ -1948,10 +1972,12 @@ class Helper:
                    "--wipe-partitions", "always", device.path],
                   "Writing the partition table", stdin=script, timeout=300)
         self.settle()
-        return self.wait_for_partition(device, 1)
+        return self.wait_for_partition(device, 1, start=MIB)
 
-    def wait_for_partition(self, device, number, timeout=20.0):
-        """The Device for a partition the kernel has just been told about."""
+    def wait_for_partition(self, device, number, timeout=20.0, start=None):
+        """The Device for a partition the kernel has just been told about.
+        With `start` (bytes), only one that begins there: the kernel may
+        still show the partition that had this number before."""
         deadline = time.monotonic() + timeout
         while True:
             for name in device.partitions():
@@ -1959,6 +1985,9 @@ class Helper:
                 if _read_int(os.path.join(entry, "partition")) != number:
                     continue
                 partition = Device(name)
+                if start is not None and (partition.start or 0) * 512 \
+                        != start:
+                    continue
                 if self.is_block_device(partition):
                     return partition
             if time.monotonic() >= deadline:
@@ -2289,8 +2318,9 @@ class Helper:
         Not fatal when it fails: the filesystem is intact and usable here.
         """
         disk = Device(volume.disk)
-        info = self.probe(disk)
-        table = info.get("PTTYPE")
+        # Not probe(): it refuses a drive with two signatures, and by now
+        # the filesystem is made and that is what has to be reported.
+        table = self.probe_table(disk)
         if table not in ("gpt", "dos") or volume.number is None:
             return None
         sfdisk = self.find_tool("sfdisk")
@@ -2503,8 +2533,9 @@ class Helper:
     # ---- free space -----------------------------------------------------------
 
     @staticmethod
-    def _free_bytes(path):
-        info = os.statvfs(path)
+    def _free_bytes(where):
+        """(free, whole size) of a filesystem, by path or open file."""
+        info = os.statvfs(where)
         return info.f_bfree * info.f_frsize, info.f_blocks * info.f_frsize
 
     def op_wipe_free(self, request):
@@ -2543,47 +2574,76 @@ class Helper:
             raise Refusal("There is too little free space on %s to "
                           "overwrite safely." % point)
 
-        directory = os.path.join(point, "%s%d" % (WIPE_PREFIX, os.getpid()))
         with self.locked():
             self.step(request, 1, 2, "fill",
                       "Overwriting the free space of %s" % point, True)
+            fill = _Fill(self.open_mount(entry), point,
+                         "%s%d" % (WIPE_PREFIX, os.getpid()))
+            self.fills.append(fill)
+            fill.create()
             try:
-                os.mkdir(directory, 0o700)
-            except OSError as exc:
-                raise Refusal("Cannot write to %s: %s"
-                              % (point, exc.strerror or exc))
-            self.fill_dirs.append(directory)
-            try:
-                written = self._fill(request, directory, point,
-                                     WIPE_PATTERNS[pattern], total, reserve)
+                written = self._fill(request, fill, WIPE_PATTERNS[pattern],
+                                     total, reserve)
             finally:
                 self.cancellable = False
                 self.step(request, 2, 2, "remove",
                           "Removing the files used for filling")
-                left = self._remove_fill(directory)
+                left = fill.remove()
+                if not left:
+                    self.fills.remove(fill)
             if left:
                 raise Refusal(
                     "The free space was overwritten, but the files used "
                     "for it could not all be removed. Delete the folder "
-                    "%s to get the space back." % directory)
+                    "%s to get the space back." % fill.path)
         return {"device": device.path, "mountpoint": point,
                 "written": written, "pattern": pattern, "forced": forced,
                 "reserve": reserve}
 
-    def _fill(self, request, directory, point, byte, total, reserve):
-        """Write files into `directory` until the filesystem is full, or
-        down to `reserve` bytes free. Returns how much was written."""
+    @staticmethod
+    def mount_id(fd):
+        """The kernel's number for the mount an open file is on."""
+        with open("/proc/self/fdinfo/%d" % fd) as handle:
+            for line in handle:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+        return None
+
+    def open_mount(self, entry):
+        """The top folder of a mounted filesystem, held open.
+
+        Files are then made and removed relative to it. By name they would
+        be looked up again each time, and the folder may belong to someone
+        who can put something else at that name in the meantime.
+        """
+        point = entry["mountpoint"]
+        try:
+            fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY
+                         | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise Refusal("Cannot open %s: %s"
+                          % (point, exc.strerror or exc))
+        try:
+            same = self.mount_id(fd) == entry["id"]
+        except (OSError, ValueError, IndexError):
+            same = False
+        if not same:
+            os.close(fd)
+            raise Refusal("Something else is mounted at %s now. Look at the "
+                          "list again." % point)
+        return fd
+
+    def _fill(self, request, fill, byte, total, reserve):
+        """Write files into the fill folder until the filesystem is full,
+        or down to `reserve` bytes free. Returns how much was written."""
+        point = fill.point
         written = synced = 0
         last = 0.0
-        number = 0
         block = byte * CHUNK if byte is not None else None
         full = False
         while not full:
-            number += 1
-            path = os.path.join(directory, "%06d" % number)
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                             0o600)
+                fd = fill.next_file()
             except OSError as exc:
                 if exc.errno in (errno.ENOSPC, errno.EDQUOT):
                     break
@@ -2595,7 +2655,8 @@ class Helper:
                 while in_file < WIPE_FILE:
                     self.check_cancel()
                     if reserve:
-                        room = self._free_bytes(point)[0] - reserve
+                        room = self._free_bytes(fill.parent)[0] \
+                            - reserve
                         if room <= 0:
                             full = True
                             break
@@ -2644,42 +2705,6 @@ class Helper:
         self.progress(request, total, total)
         return written
 
-    def _remove_fill(self, directory):
-        """Delete a fill directory. Returns what could not be removed."""
-        left = []
-        try:
-            names = sorted(os.listdir(directory))
-        except OSError:
-            names = []
-        for attempt in range(2):
-            left = []
-            for name in names:
-                path = os.path.join(directory, name)
-                try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    left.append(path)
-            if not left:
-                break
-            # A completely full copy-on-write filesystem can need room to
-            # delete; whatever was removed so far has made some.
-            os.sync()
-            names = [os.path.basename(path) for path in left]
-        try:
-            os.rmdir(directory)
-        except OSError:
-            if not left and os.path.isdir(directory):
-                left.append(directory)
-        # A copy-on-write filesystem gives the room back when it next
-        # commits; asked to now, so the space is free again when this says
-        # it is done.
-        os.sync()
-        if directory in self.fill_dirs and not left:
-            self.fill_dirs.remove(directory)
-        return left
-
     def op_wipe_cleanup(self, request):
         """Remove fill files a previous run left behind (a power cut, a
         crash): they are only recognisable waste of space."""
@@ -2690,16 +2715,25 @@ class Helper:
             if entry["name"] not in family or "rw" not in entry["options"]:
                 continue
             try:
-                names = os.listdir(entry["mountpoint"])
+                parent = self.open_mount(entry)
+            except Refusal:
+                continue
+            try:
+                names = [name for name in os.listdir(parent)
+                         if name.startswith(WIPE_PREFIX)]
+                for name in names:
+                    # A handle of its own for each: closing one must not
+                    # take the folder away from the next.
+                    fill = _Fill(os.dup(parent), entry["mountpoint"], name)
+                    try:
+                        if fill.adopt() and not fill.remove():
+                            removed += 1
+                    finally:
+                        fill.close()
             except OSError:
                 continue
-            for name in names:
-                path = os.path.join(entry["mountpoint"], name)
-                if (name.startswith(WIPE_PREFIX) and os.path.isdir(path)
-                        and not os.path.islink(path)
-                        and path not in self.fill_dirs):
-                    if not self._remove_fill(path):
-                        removed += 1
+            finally:
+                os.close(parent)
         return {"device": device.path, "removed": removed}
 
     # ---- checking and repairing -------------------------------------------------
@@ -2972,9 +3006,15 @@ class Helper:
                 return False
         return True
 
-    def digest_of(self, request, path, length, name):
-        """SHA-256 of the first `length` bytes as they are on the medium."""
-        reader = _Direct(path)
+    def digest_of(self, request, path, length, name, theirs=False):
+        """SHA-256 of the first `length` bytes as they are on the medium.
+        `theirs`: a file of the user's, opened as the user."""
+        with self.as_user() if theirs else contextlib.nullcontext():
+            try:
+                reader = _Direct(path)
+            except OSError as exc:
+                raise Refusal("%s could not be read back: %s."
+                              % (name, exc.strerror or exc))
         digest = hashlib.sha256()
         offset = 0
         last = 0.0
@@ -3234,7 +3274,6 @@ class Helper:
         if mode not in ("exact", "smart"):
             raise Refusal("Unknown kind of copy.")
         verify = request.get("verify", True) is not False
-        skip_errors = bool(request.get("skip_errors"))
         grow = bool(request.get("grow"))
 
         source = self.target(request, key="source",
@@ -3430,7 +3469,8 @@ class Helper:
             done = []
             for part, fstype, method in parts:
                 self.check_cancel()
-                twin = self.wait_for_partition(target, part.number)
+                twin = self.wait_for_partition(
+                    target, part.number, start=part.start * 512)
                 if twin.size < part.size:
                     raise Refusal("%s came out smaller than %s."
                                   % (twin.path, part.path))
@@ -3487,15 +3527,32 @@ class Helper:
 
     def refuse_same_drive(self, path, device):
         """An image cannot be kept on the drive it is an image of."""
+        folder = os.path.dirname(path) or "/"
+        # Looked up as the user: root would answer for folders that are not
+        # theirs to see, and may be kept out of ones that are.
+        with self.as_user():
+            try:
+                fd = os.open(folder, os.O_PATH | os.O_DIRECTORY
+                             | os.O_CLOEXEC)
+            except OSError as exc:
+                raise Refusal("%s: %s" % (folder, exc.strerror or exc))
         try:
-            where = os.stat(os.path.dirname(path) or "/").st_dev
-        except OSError as exc:
-            raise Refusal("%s: %s" % (os.path.dirname(path),
-                                      exc.strerror or exc))
+            where = os.fstat(fd).st_dev
+            # A Btrfs subvolume has a device number of its own; the mount
+            # it is reached through is the drive's all the same.
+            mount = self.mount_id(fd)
+        except (OSError, ValueError, IndexError) as exc:
+            raise Refusal("%s: %s" % (folder, exc))
+        finally:
+            os.close(fd)
         family = Device(device.disk).family()
         for entry in mount_entries():
             if entry["name"] not in family:
                 continue
+            if entry["id"] == mount:
+                raise Refusal(
+                    "That folder is on %s itself. Choose a place on "
+                    "another drive." % device.disk_path)
             try:
                 if os.stat(entry["mountpoint"]).st_dev == where:
                     raise Refusal(
@@ -3536,12 +3593,19 @@ class Helper:
                     "There is not enough room for the image: it needs %s "
                     "and %s is free there." % (_megabytes(source.size),
                                                _megabytes(free)))
-            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-            flags |= os.O_TRUNC if request.get("overwrite") else os.O_EXCL
+            flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            # `ours`: the file holds nothing but what this wrote, so it is
+            # removed when the image is not finished. One that was there
+            # keeps its contents until the copying really starts.
+            ours = True
             try:
-                out = os.open(path, flags, 0o644)
-            except FileExistsError:
-                raise Refusal("%s already exists." % path)
+                try:
+                    out = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+                except FileExistsError:
+                    if not request.get("overwrite"):
+                        raise Refusal("%s already exists." % path)
+                    out = os.open(path, flags)
+                    ours = False
             except OSError as exc:
                 raise Refusal("Cannot create %s: %s"
                               % (path, exc.strerror or exc))
@@ -3551,6 +3615,7 @@ class Helper:
         try:
             if not stat.S_ISREG(os.fstat(out).st_mode):
                 raise Refusal("%s is not an ordinary file." % path)
+            os.set_blocking(out, True)
             with self.locked():
                 if mounted:
                     begin("unmount", "Unmounting %s" % source.path, True)
@@ -3558,6 +3623,13 @@ class Helper:
                 begin("copy", "Copying %s to %s" % (source.path, path), True)
                 src = self.open_exclusive(source, write=False)
                 try:
+                    self.check_cancel()
+                    ours = True
+                    try:
+                        os.ftruncate(out, 0)
+                    except OSError as exc:
+                        raise Refusal("Cannot replace %s: %s"
+                                      % (path, exc.strerror or exc))
                     read = self.device_reader(src, source.size, source.path,
                                               skip_errors, skipped)
                     if compress:
@@ -3591,26 +3663,29 @@ class Helper:
                     self.cancellable = True
                     begin("verify", "Reading the image back and comparing "
                           "it", True)
-                    if self.image_digest(request, path, source.size,
+                    if self.image_digest(request, out, source.size,
                                          compress) != digest.hexdigest():
                         raise Refusal(
                             "The image does not read back the same as what "
                             "was written. The drive it was saved on is "
                             "faulty; do not rely on this image.")
+            stored = os.fstat(out).st_size
             complete = True
         except Cancelled:
             raise Cancelled("Stopped. The unfinished image file was "
-                            "removed; the source was not changed.")
+                            "removed; the source was not changed." if ours
+                            else "Stopped before anything was copied. %s is "
+                            "as it was." % path)
         finally:
             os.close(out)
-            if not complete:
+            if not complete and ours:
                 with self.as_user():
                     try:
                         os.unlink(path)
                     except OSError:
                         pass
         return {"source": source.path, "path": path, "size": source.size,
-                "stored": os.path.getsize(path), "compressed": compress,
+                "stored": stored, "compressed": compress,
                 "verified": verify, "sha256": digest.hexdigest(),
                 "skipped": skipped,
                 "skipped_bytes": sum(size for _start, size in skipped),
@@ -3634,14 +3709,23 @@ class Helper:
             raise Refusal("Writing %s failed: %s"
                           % (path, exc.strerror or exc))
 
-    def image_digest(self, request, path, length, compressed):
-        """SHA-256 of an image's contents, read back from the medium."""
+    def image_digest(self, request, image, length, compressed):
+        """SHA-256 of an image's contents, read back from the medium.
+        `image` is the open file it was written to: read through that, it
+        is the file that was written whatever is at its name by now."""
+        path = "/proc/self/fd/%d" % image
         if not compressed:
-            return self.digest_of(request, path, length, "The image")
+            return self.digest_of(request, path, length, "The image",
+                                  theirs=True)
         digest = hashlib.sha256()
         done = 0
         last = 0.0
-        fd = os.open(path, os.O_RDONLY)
+        with self.as_user():
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            except OSError as exc:
+                raise Refusal("The image could not be read back: %s"
+                              % (exc.strerror or exc))
         try:
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         except OSError:
@@ -3667,17 +3751,26 @@ class Helper:
                           % (_megabytes(done), _megabytes(length)))
         return digest.hexdigest()
 
-    def open_image(self, path):
-        """(file object, is it gzip) for an image, opened as the user."""
+    def open_theirs(self, path):
+        """An ordinary file the user may read, opened for reading."""
         with self.as_user():
             try:
-                fd = os.open(path, os.O_RDONLY)
+                # Without O_NONBLOCK, a pipe at this name would hold this
+                # process until somebody wrote to it.
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK
+                             | os.O_CLOEXEC)
             except OSError as exc:
                 raise Refusal("Cannot open %s: %s"
                               % (path, exc.strerror or exc))
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise Refusal("%s is not an ordinary file." % path)
+        os.set_blocking(fd, True)
+        return fd
+
+    def open_image(self, path):
+        """(file object, is it gzip) for an image, opened as the user."""
+        fd = self.open_theirs(path)
         packed = os.pread(fd, 2, 0) == b"\x1f\x8b"
         return os.fdopen(fd, "rb"), packed
 
@@ -3844,7 +3937,8 @@ class Helper:
                     "type", "")).lower() in EXTENDED_TYPES)})
         entries.sort(key=lambda entry: entry["start"])
         return {"label": label, "unit": unit, "first": max(first, MIB),
-                "end": end, "entries": entries, "dump": dump}
+                "end": end, "entries": entries, "dump": dump,
+                "id": str(table.get("id", "")).lower()}
 
     @staticmethod
     def _container(layout):
@@ -4174,7 +4268,12 @@ class Helper:
                 argv += ["-U", found["UUID"]]
             if found.get("LABEL"):
                 argv += ["-L", found["LABEL"]]
-            self.tool(argv + [device.path], "Recreating the swap area")
+            argv.append(device.path)
+            if size is not None:
+                # In KiB. The partition is made smaller afterwards; an area
+                # written for its old size would not be accepted as swap.
+                argv.append(str(size // 1024))
+            self.tool(argv, "Recreating the swap area")
 
     def resize_rules(self, device, fstype, grow):
         """How the filesystem is resized in this direction ("online",
@@ -4778,6 +4877,8 @@ class Helper:
                           "was changed.")
         table = self.probe_table(disk)
         saved = None
+        if table not in ("gpt", "dos"):
+            self.refuse_whole_drive_use(disk)
         with self.locked():
             self.step(request, 1, 2, "table",
                       "Putting the partition back into the table")
@@ -4837,6 +4938,25 @@ class Helper:
         return {"device": volume.path, "fstype": fstype,
                 "label": info.get("LABEL", ""), "table": table,
                 "saved": saved}
+
+    def refuse_whole_drive_use(self, disk):
+        """Refuse to write a first partition table onto a drive that is
+        used whole: a filesystem, an encrypted volume, LVM or RAID can sit
+        on a drive without partitions, and the table would go over it."""
+        self.refuse_system(disk)
+        self.refuse_stacked(disk)
+        mounts = self.mounts_of(disk)
+        if mounts:
+            raise Refusal(
+                "%s has no partitions and is mounted as a whole at %s. A "
+                "partition table would damage what is on it. Nothing was "
+                "changed." % (disk.path, mounts[0]))
+        kind = self.probe(disk).get("TYPE")
+        if kind:
+            raise Refusal(
+                "%s has no partitions: all of it is one volume (%s). A "
+                "partition table would damage that. Nothing was changed."
+                % (disk.path, kind))
 
     # ---- partitions: moving one ------------------------------------------------------
 
@@ -4920,7 +5040,9 @@ class Helper:
                       "old_start": entry["start"], "new_start": start,
                       "size": entry["size"], "unit": layout["unit"],
                       "fstype": fstype, "saved": saved, "done": 0,
-                      "stage": "copy"}
+                      "stage": "copy", "table_id": layout["id"],
+                      "piece": self._move_piece(start - entry["start"],
+                                                entry["size"])}
             result = self._carry_out_move(request, disk, device, record,
                                           begin, fresh=True)
             begin("verify", "Checking the result")
@@ -4931,6 +5053,12 @@ class Helper:
         result.update(was_mounted=mounted, saved=saved)
         return result
 
+    @staticmethod
+    def _move_piece(shift, size):
+        """How much of a partition is moved at a time: where the old and
+        the new place overlap, never more than the distance."""
+        return min(CHUNK, abs(shift)) if abs(shift) < size else CHUNK
+
     def _carry_out_move(self, request, disk, device, record, begin, fresh):
         """Copy the blocks and repoint the table, from wherever the record
         says the work has got to."""
@@ -4939,7 +5067,8 @@ class Helper:
                           record["size"])
         shift = new - old
         overlap = abs(shift) < size
-        piece = min(CHUNK, abs(shift)) if overlap else CHUNK
+        # As recorded: "done" counts pieces of the size they had then.
+        piece = record.get("piece") or self._move_piece(shift, size)
         pieces = -(-size // piece)
         try:
             os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
@@ -5128,11 +5257,32 @@ class Helper:
                 "The partition table of %s has changed since the move was "
                 "interrupted, so it cannot be taken up again safely."
                 % disk.path)
+        # The table's own ID, which goes where the drive goes: another drive
+        # of the same size and layout does not have it. (A serial number
+        # changes with the USB enclosure, and a partition left half moved
+        # must stay possible to finish.) Older records have none.
+        if record.get("table_id") and layout["id"] != record["table_id"]:
+            raise Refusal(
+                "%s is not the drive the interrupted move was on: its "
+                "partition table is a different one. Connect the right "
+                "drive and try again." % disk.path)
+        piece = record.get("piece")
+        shift = record["new_start"] - record["old_start"]
+        if piece is not None and (
+                not isinstance(piece, int) or piece <= 0
+                or piece > max(CHUNK, 64 * MIB)
+                or (abs(shift) < record["size"] and piece > abs(shift))):
+            raise Refusal("The record of the interrupted move is damaged, "
+                          "so it cannot be taken up again safely.")
         for other in disk.partitions():
             part = Device(other)
-            if part.number == record["number"] and self.mounts_of(part):
+            if part.number != record["number"]:
+                continue
+            if self.mounts_of(part):
                 raise Refusal("%s is mounted. A partly moved partition "
                               "must not be used; unmount it." % part.path)
+            self.refuse_system(part)
+            self.refuse_stacked(part)
         names = (["move"] if record["stage"] == "copy" else []) + ["table"]
 
         def begin(key, text, cancellable=False):
@@ -5141,6 +5291,8 @@ class Helper:
         device = next((Device(n) for n in disk.partitions()
                        if Device(n).number == record["number"]), None)
         with self.locked():
+            if device is not None:
+                self.assert_free(device)
             result = self._carry_out_move(request, disk, device, record,
                                           begin, fresh=False)
         result["resumed"] = True
@@ -5289,9 +5441,10 @@ class Helper:
 
         stopped = ("Stopped. What was copied is kept: choose the same file "
                    "again to carry on from there.")
-        # /dev/fd/N reaches the file that is open as N, whatever is at its
-        # name by the time ddrescue opens it.
-        files = ["/dev/fd/%d" % image, "/dev/fd/%d" % record]
+        # /proc/self/fd/N reaches the file that is open as N, whatever is at
+        # its name by the time ddrescue opens it. (/dev/fd is a link to the
+        # same that the recovery stick's system does not have.)
+        files = ["/proc/self/fd/%d" % image, "/proc/self/fd/%d" % record]
         try:
             with self.locked():
                 if mounted:
@@ -5322,27 +5475,59 @@ class Helper:
         """Present an image file as a read-only drive, partitions and all,
         so that everything that works on a drive works on the image."""
         path = self.image_path(request)
-        losetup = self.need("losetup")
-        with self.as_user():
-            try:
-                fd = os.open(path, os.O_RDONLY)
-            except OSError as exc:
-                raise Refusal("Cannot open %s: %s"
-                              % (path, exc.strerror or exc))
+        self.need("losetup")             # what it is closed with later
+        fd = self.open_theirs(path)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise Refusal("%s is not an ordinary file." % path)
+            self.step(request, 1, 1, "attach", "Opening the image")
+            device = self.attach_loop(fd, path)
         finally:
             os.close(fd)
-        self.step(request, 1, 1, "attach", "Opening the image")
-        out = self.tool([losetup, "--find", "--show", "--partscan",
-                         "--read-only", path], "Opening the image",
-                        timeout=120)
         self.settle()
-        device = out.strip().splitlines()[-1] if out.strip() else ""
-        if not device.startswith(DEV_ROOT + "/loop"):
-            raise Refusal("The image was opened, but not where expected.")
         return {"device": device, "path": path}
+
+    @staticmethod
+    def attach_loop(fd, path):
+        """A read-only loop device over the open file `fd`; returns its
+        path.
+
+        Asked of the kernel directly, because losetup takes a name and
+        opens it again, as root: by then the name may lead to a file the
+        user could not read. `path` is only what the kernel shows for it.
+        """
+        # struct loop_config: the file, a block size of the kernel's
+        # choice, struct loop_info64, and eight words to spare.
+        config = struct.pack(
+            "=II 5Q 4I 64s 64s 32s 2Q 8Q", fd, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, LO_FLAGS_READ_ONLY | LO_FLAGS_PARTSCAN,
+            os.fsencode(path)[:63], b"", b"", *[0] * 10)
+        try:
+            control = os.open(LOOP_CONTROL, os.O_RDWR | os.O_CLOEXEC)
+        except OSError as exc:
+            raise Refusal("Images cannot be opened as drives on this system "
+                          "(%s: %s)." % (LOOP_CONTROL, exc.strerror or exc))
+        try:
+            for _attempt in range(16):
+                name = "%s/loop%d" % (DEV_ROOT, fcntl.ioctl(
+                    control, LOOP_CTL_GET_FREE))
+                loop = os.open(name, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    fcntl.ioctl(loop, LOOP_CONFIGURE, config)
+                    return name
+                except OSError as exc:
+                    # Taken by another program since it was found free.
+                    if exc.errno != errno.EBUSY:
+                        raise
+                finally:
+                    os.close(loop)
+            raise Refusal("No free loop device could be found. Try again.")
+        except OSError as exc:
+            if exc.errno in (errno.ENOTTY, errno.EINVAL):
+                raise Refusal("The image could not be opened as a drive: "
+                              "that takes Linux 5.8 or newer.")
+            raise Refusal("The image could not be opened as a drive: %s"
+                          % (exc.strerror or exc))
+        finally:
+            os.close(control)
 
     def op_image_detach(self, request):
         device = self.target(request, system=True, writable=False)
@@ -5817,8 +6002,9 @@ class Helper:
         path = os.path.normpath(path)
         owner = invoking_user()
         try:
-            info = os.lstat(path)
-            marked = os.lstat(os.path.join(path, SESSION_MARK))
+            with self.as_user():
+                info = os.lstat(path)
+                marked = os.lstat(os.path.join(path, SESSION_MARK))
         except OSError:
             raise Refusal("%s is not a recovery folder." % path)
         if not stat.S_ISDIR(info.st_mode) or not stat.S_ISREG(marked.st_mode):
@@ -5838,7 +6024,8 @@ class Helper:
         path = os.path.normpath(path)
         owner = invoking_user()
         try:
-            info = os.lstat(path)
+            with self.as_user():
+                info = os.lstat(path)
         except OSError:
             raise Refusal("%s does not exist." % path)
         if not stat.S_ISDIR(info.st_mode):
@@ -5883,8 +6070,7 @@ class Helper:
         if deleted:
             fls, fsstat = self.need("fls"), self.need("fsstat")
         if content:
-            photorec = self.need("photorec")
-        owner = invoking_user()
+            photorec = self.as_reader(self.need("photorec"))
 
         names = (["deleted"] if deleted else []) + (
             ["records"] if records else []) + (
@@ -5918,25 +6104,23 @@ class Helper:
                     body = os.path.join(session, BODY_NAME % part.name)
                     with self.as_user():
                         try:
-                            out = os.open(body, os.O_WRONLY | os.O_CREAT
+                            out = os.open(body, os.O_RDWR | os.O_CREAT
                                           | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
                         except OSError as exc:
                             raise Refusal("Cannot write to %s: %s"
                                           % (session, exc.strerror or exc))
-                    try:
+                    count = 0
+                    with os.fdopen(out, "rb") as listing:
                         code, lines = self.stream(
                             [fls, "-r", "-d", "-m", "/", part.path],
                             "Listing deleted files", ok=None, stdout=out,
                             stopped_text=stopped)
-                    finally:
-                        os.close(out)
-                    count = 0
-                    try:
-                        with open(body, "rb") as handle:
-                            for line in handle:
+                        try:
+                            listing.seek(0)
+                            for line in listing:
                                 count += line.count(b"(deleted")
-                    except OSError:
-                        pass
+                        except OSError:
+                            pass
                     if code != 0 and count == 0:
                         result["unlisted"].append(
                             {"device": part.path, "fstype": kind,
@@ -5960,14 +6144,28 @@ class Helper:
             if content:
                 begin("content", "Reading every sector of %s for files"
                       % device.path)
+                found = os.path.join(session, FOUND_DIR)
                 with self.as_user():
                     try:
-                        os.makedirs(os.path.join(session, FOUND_DIR),
-                                    exist_ok=True)
+                        os.makedirs(found, exist_ok=True)
+                        ordinary = stat.S_ISDIR(os.lstat(found).st_mode)
                     except OSError as exc:
                         raise Refusal("Cannot write to %s: %s"
                                       % (session, exc.strerror or exc))
-                found = os.path.join(session, FOUND_DIR)
+                if not ordinary:
+                    raise Refusal("%s is a link. Remove it and search "
+                                  "again." % found)
+                # A PhotoRec that cannot open its log waits for a key to be
+                # pressed, forever: there is no keyboard here.
+                record = os.path.join(found, PHOTOREC_LOG)
+                with self.as_user():
+                    try:
+                        os.close(os.open(record, os.O_WRONLY | os.O_CREAT
+                                         | os.O_APPEND | os.O_NOFOLLOW
+                                         | os.O_NONBLOCK, 0o644))
+                    except OSError as exc:
+                        raise Refusal("Cannot write to %s: %s"
+                                      % (record, exc.strerror or exc))
 
                 def follow(line):
                     seen = re.search(r"Reading sector\s+(\d+)/(\d+)", line)
@@ -5981,13 +6179,14 @@ class Helper:
 
                 try:
                     self.stream(
-                        [photorec, "/log", "/d", os.path.join(found, "part"),
-                         "/cmd", device.path, command],
+                        photorec + ["/log", "/d", os.path.join(found, "part"),
+                                    "/cmd", device.path, command],
                         "Searching by content", on_line=follow, ok=None,
                         keep=10, stopped_text=stopped, cwd=found,
                         env=PHOTOREC_ENV)
                 finally:
-                    result["found"] = self._hand_over(found, owner)
+                    with self.as_user():
+                        result["found"] = self._count_found(found)
         return result
 
     @staticmethod
@@ -6259,22 +6458,33 @@ class Helper:
             os.close(fd)
         return written
 
+    def as_reader(self, tool):
+        """The command that runs `tool` as the user who asked, with one
+        thing more than they can do: read any file, drives included.
+
+        For a tool that both reads the drive and makes files of its own in
+        the user's folder, under names it chooses. Run as root it would
+        write wherever a link in that folder led; run like this it writes
+        only what the user could, and what it makes is theirs. On the
+        recovery stick there is no user but root, and nobody to protect
+        from.
+        """
+        owner = invoking_user()
+        if owner is None:
+            return [tool]
+        return [self.need("setpriv"), "--reuid", str(owner[0]),
+                "--regid", str(owner[1]),
+                "--groups", ",".join(str(g) for g in user_groups(owner)),
+                "--no-new-privs", "--inh-caps", "-all,+dac_read_search",
+                "--ambient-caps", "-all,+dac_read_search",
+                "--bounding-set", "-all,+dac_read_search", "--", tool]
+
     @staticmethod
-    def _hand_over(folder, owner):
-        """Give what a tool run as root wrote into the recovery folder to
-        the user. Returns how many files there are."""
-        count = 0
-        for base, dirs, files in os.walk(folder):
-            for name in dirs + files:
-                path = os.path.join(base, name)
-                try:
-                    if owner is not None and not os.path.islink(path):
-                        os.chown(path, owner[0], owner[1])
-                except OSError:
-                    pass
-            count += sum(1 for name in files
-                         if not name.startswith(("photorec.", "report.")))
-        return count
+    def _count_found(folder):
+        """How many files a search by content has saved."""
+        return sum(1 for _base, _dirs, files in os.walk(folder)
+                   for name in files
+                   if not name.startswith(("photorec.", "report.")))
 
     @staticmethod
     def _safe_parts(path):
@@ -6387,7 +6597,12 @@ class Helper:
                              str(entry["inode"])],
                             "Recovering a file", ok=None, stdout=out,
                             stopped_text=stopped)
-                    os.fsync(out)
+                    try:
+                        os.fsync(out)
+                    except OSError as exc:
+                        # This file did not reach the drive; the others
+                        # may still.
+                        code, lines = 1, [exc.strerror or str(exc)]
                     size = os.fstat(out).st_size
                 finally:
                     os.close(out)
@@ -6616,7 +6831,8 @@ class Helper:
                 "a signed shim with GRUB (in the EFI partition, or from the "
                 "shim-signed and grub-efi-amd64-signed packages) nor GRUB's "
                 "EFI modules (grub2-efi-x64-modules) to build one.")
-        self.need("sfdisk", "wipefs", "blkid", "mount", "umount")
+        for name in ("sfdisk", "wipefs", "blkid", "mount", "umount"):
+            self.need(name)
         self.need(*FILESYSTEMS["vfat"]["mkfs"])
         files = self.staged_files(request)
         try:
@@ -6801,8 +7017,13 @@ class Helper:
             except OSError:
                 pass
         self.temp_mounts = []
-        for directory in list(self.fill_dirs):
-            self._remove_fill(directory)
+        for fill in self.fills:
+            if fill.folder is not None:
+                fill.remove()
+            # Closed whatever is left: held open, it would keep the drive
+            # from being unmounted.
+            fill.close()
+        self.fills = []
 
     # ---- the protocol ---------------------------------------------------------
 
@@ -6889,20 +7110,25 @@ class Helper:
         crashed has not changed their mind. The operation is carried through
         and this process exits when it is done.
         """
-        stdin = stdin if stdin is not None else sys.stdin
+        # Read by hand rather than with readline(): that takes in all there
+        # is and returns one line, and select() then waits for more while a
+        # cancel that came in the same breath sits unread.
+        source = (stdin if stdin is not None else sys.stdin).fileno()
+        pending = b""
         while not self.finished:
             try:
-                ready, _, _ = select.select([stdin], [], [], 1.0)
+                ready, _, _ = select.select([source], [], [], 1.0)
+                if not ready:
+                    continue
+                data = os.read(source, 65536)
             except (OSError, ValueError):
                 break
-            if not ready:
-                continue
-            line = stdin.readline()
-            if not line:                 # EOF: the client exited or was killed
+            if not data:                 # EOF: the client exited or was killed
                 break
-            line = line.strip()
-            if line:
-                self.handle(line)
+            *lines, pending = (pending + data).split(b"\n")
+            for line in lines:
+                if line.strip() and not self.finished:
+                    self.handle(line.decode("utf-8", "replace"))
         self.wait_for_job()
 
     def wait_for_job(self):
@@ -6910,6 +7136,97 @@ class Helper:
         if job is not None:
             job.join()
         self.cleanup()
+
+
+class _Fill:
+    """The folder of files that overwriting free space makes, and removes.
+
+    The top folder of a filesystem can belong to the user, or to anyone, and
+    this process is root. So the folder is reached only through the open
+    handle on its parent, never through a link, and what is deleted is only
+    what was made here (or, left by an earlier run, is named like it).
+    """
+
+    #: What the files are called: numbers, nothing else.
+    NAME = re.compile(r"^[0-9]{6,}$")
+
+    def __init__(self, parent, point, name):
+        self.parent = parent             # the open top folder; ours to close
+        self.point = point
+        self.name = name
+        self.path = os.path.join(point, name)        # to tell the user
+        self.folder = None
+        self.files = []
+
+    def _open(self):
+        self.folder = os.open(self.name, os.O_RDONLY | os.O_DIRECTORY
+                              | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=self.parent)
+
+    def create(self):
+        try:
+            os.mkdir(self.name, 0o700, dir_fd=self.parent)
+            self._open()
+        except OSError as exc:
+            raise Refusal("Cannot write to %s: %s"
+                          % (self.point, exc.strerror or exc))
+
+    def adopt(self):
+        """Take on a folder an earlier run left. False if it is not one."""
+        try:
+            self._open()
+            self.files = sorted(n for n in os.listdir(self.folder)
+                                if self.NAME.match(n))
+        except OSError:
+            return False
+        return True
+
+    def next_file(self):
+        """The next file to fill, open for writing. Raises OSError."""
+        name = "%06d" % (len(self.files) + 1)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                     dir_fd=self.folder)
+        self.files.append(name)
+        return fd
+
+    def remove(self):
+        """Delete the files and the folder. Returns whether any is left."""
+        for _attempt in range(2):
+            left = []
+            for name in self.files:
+                try:
+                    os.unlink(name, dir_fd=self.folder)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    left.append(name)
+            self.files = left
+            if not left:
+                break
+            # A completely full copy-on-write filesystem can need room to
+            # delete; whatever was removed so far has made some.
+            os.sync()
+        gone = True
+        try:
+            os.rmdir(self.name, dir_fd=self.parent)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            gone = False
+        # A copy-on-write filesystem gives the room back when it next
+        # commits; asked to now, so the space is free again when this says
+        # it is done.
+        os.sync()
+        if gone and not self.files:
+            self.close()
+        return not gone or bool(self.files)
+
+    def close(self):
+        for fd in (self.folder, self.parent):
+            if fd is not None:
+                os.close(fd)
+        self.folder = self.parent = None
 
 
 class _Lock:

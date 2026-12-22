@@ -27,7 +27,7 @@ from . import helperbase, installation, log
 # Has to equal the helper's own. Raised on both sides whenever a request's
 # meaning or a reply's contents change, so that an older installed helper is
 # refused at the handshake rather than half-understood.
-PROTOCOL_VERSION = 15
+PROTOCOL_VERSION = 16
 
 HELPER_PATHS = helperbase.DISK.paths
 HELPER_INSTALL_PATH = helperbase.DISK.install_path

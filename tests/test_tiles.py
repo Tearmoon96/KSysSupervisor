@@ -249,7 +249,6 @@ class BackdropTest(TileTestCase):
 
     def test_light_cards_sit_above_the_backdrop(self):
         """A card the same tone as its ground is no card at all."""
-        from PyQt6.QtGui import QColor
         from ksyssupervisor.widgets import Card, backdrop_colour
         palette = self._palette((252, 252, 252))
         card = Card()

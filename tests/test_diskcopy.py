@@ -14,6 +14,7 @@ import gc
 import gzip
 import hashlib
 import os
+import struct
 import sys
 import unittest
 import warnings
@@ -529,6 +530,38 @@ class ImageCreateTest(ImageCase):
         self.create(overwrite=True)
         self.assertEqual(os.path.getsize(self.image), 4 * MIB)
 
+    def test_a_source_in_use_leaves_the_old_image_alone(self):
+        """Replacing a backup must not cost the backup when the new one
+        cannot even be started."""
+        with open(self.image, "w") as handle:
+            handle.write("the last good backup")
+        busy = self.module.Refusal("in use")
+        with mock.patch.object(self.helper, "open_exclusive",
+                               side_effect=busy):
+            self.assertIn("in use", self.refused(self.ask(
+                "image_create", "sdx", overwrite=True)))
+        with open(self.image) as handle:
+            self.assertEqual(handle.read(), "the last good backup")
+
+    def test_the_file_written_is_the_one_read_back(self):
+        """Whatever is at its name by then."""
+        real = self.helper.image_digest
+
+        def swapped(*args):
+            os.rename(self.image, self.image + ".aside")
+            with open(self.image, "wb") as handle:
+                handle.write(b"\xee" * (4 * MIB))
+            return real(*args)
+        self.helper.image_digest = swapped
+        self.assertTrue(self.create()["verified"])
+
+    def test_a_pipe_does_not_hold_the_helper(self):
+        os.mkfifo(self.image)
+        self.assertIn("not an ordinary file",
+                      self.refused(self.ask("image_restore", "sdy")))
+        self.assertTrue(self.refused(self.ask("image_create", "sdx",
+                                              overwrite=True)))
+
     def test_a_path_that_is_not_a_plain_absolute_file_is_refused(self):
         for path in ("relative.img", "", None, "/dev/\0x"):
             self.assertIn("not a file path",
@@ -646,8 +679,8 @@ class RescueImageTest(ImageCase):
         for args in self.tools.of("ddrescue"):
             self.assertNotIn(self.image, args)
             self.assertNotIn(self.mapfile, args)
-            self.assertTrue(args[-2].startswith("/dev/fd/"))
-            self.assertTrue(args[-1].startswith("/dev/fd/"))
+            self.assertTrue(args[-2].startswith("/proc/self/fd/"))
+            self.assertTrue(args[-1].startswith("/proc/self/fd/"))
         self.assertEqual(len(self.tools.options["pass_fds"]), 2)
 
     def test_names_swapped_for_links_after_opening_lead_nowhere(self):
@@ -720,6 +753,67 @@ class RescueImageTest(ImageCase):
         self.refused(self.ask("rescue_image", "sdx", resume=True,
                               path=self.image + "x"))
         self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+
+class AttachImageTest(ImageCase):
+    """An image opened as a drive: the kernel is handed the file that was
+    opened as the user, not its name to open again as root."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.image, "wb") as handle:
+            handle.write(b"x" * MIB)
+        self.controls = []
+        self.busy = 0
+        self.module.LOOP_CONTROL = os.path.join(self.root, "loop-control")
+        open(self.module.LOOP_CONTROL, "w").close()
+        open(self.path("loop7"), "w").close()
+
+    def ioctl(self, fd, code, data=None):
+        if code == self.module.LOOP_CTL_GET_FREE:
+            return 7
+        self.assertEqual(code, self.module.LOOP_CONFIGURE)
+        if self.busy:
+            self.busy -= 1
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        self.controls.append(data)
+        self.attached = os.fstat(struct.unpack_from("=I", data)[0]).st_ino
+        return 0
+
+    def attach(self):
+        with mock.patch.object(self.module.fcntl, "ioctl", self.ioctl):
+            return self.helper.op_image_attach(self.ask("image_attach",
+                                                        "sdx"))
+
+    def test_the_open_file_is_attached_read_only_with_its_partitions(self):
+        wanted = os.stat(self.image).st_ino
+        real = self.helper.attach_loop
+
+        def swapped(fd, path):
+            os.rename(self.image, self.image + ".aside")
+            os.symlink("/etc/hostname", self.image)
+            return real(fd, path)
+        self.helper.attach_loop = swapped
+        before = set(os.listdir("/proc/self/fd"))
+        result = self.attach()
+        self.assertEqual(result["device"], self.path("loop7"))
+        self.assertEqual(self.attached, wanted)
+        config, = self.controls
+        self.assertEqual(len(config), 304)       # struct loop_config
+        self.assertEqual(struct.unpack_from("=I", config, 8 + 52)[0], 1 | 8)
+        self.assertEqual(self.tools.of("losetup"), [])
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_a_loop_device_taken_meanwhile_is_not_the_end(self):
+        self.busy = 3
+        self.assertEqual(self.attach()["device"], self.path("loop7"))
+
+    def test_what_is_not_an_ordinary_file_is_refused(self):
+        os.remove(self.image)
+        os.mkfifo(self.image)
+        with self.assertRaises(self.module.Refusal) as caught:
+            self.attach()
+        self.assertIn("not an ordinary file", str(caught.exception))
 
 
 class ActingAsTheUserTest(ImageCase):

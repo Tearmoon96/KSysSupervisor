@@ -27,6 +27,7 @@ error()   { echo -e "${RED}${BOLD}[ERROR]${NC} $1"; }
 
 FAILURES=()
 REMOVED=0
+DELEGATED=0        # a copy of this script removed something, as another user
 DRY_RUN=0
 
 # Remove one path and confirm it is gone.
@@ -74,7 +75,9 @@ Options:
               utility) and their polkit policies, leaving the application
               itself installed
   --purge     Also delete settings (~/.config/KSysSupervisor), including saved
-              fan names and window geometry
+              fan names and window geometry, the log and the drives' health
+              history (~/.local/state/KSysSupervisor). Saved file searches
+              are yours and are kept
   --dry-run   List what would be removed, change nothing
   --help      Show this message
 
@@ -116,9 +119,11 @@ fi
 if [ "$TARGET_USER" = "$(id -un)" ]; then
     DATA_HOME="${XDG_DATA_HOME:-$USER_HOME/.local/share}"
     CONFIG_HOME="${XDG_CONFIG_HOME:-$USER_HOME/.config}"
+    STATE_HOME="${XDG_STATE_HOME:-$USER_HOME/.local/state}"
 else
     DATA_HOME="$USER_HOME/.local/share"
     CONFIG_HOME="$USER_HOME/.config"
+    STATE_HOME="$USER_HOME/.local/state"
 fi
 
 # ---- detection --------------------------------------------------------------
@@ -270,6 +275,7 @@ uninstall_user() {
         runuser -u "$TARGET_USER" -- env -i HOME="$USER_HOME" PATH="$PATH" \
             bash "$(realpath "$0")" "${flags[@]}" </dev/null \
             || FAILURES+=("${TARGET_USER}'s files")
+        [ "$HAVE_USER" -eq 1 ] && DELEGATED=1
         return 0
     fi
 
@@ -282,8 +288,15 @@ uninstall_user() {
         # geometry, which they may well want back on the next install.
         drop "$CONFIG_HOME/KSysSupervisor"
         drop "$CONFIG_HOME/KSysSupervisor.conf"
+        # The log and the drives' health history.
+        drop "$STATE_HOME/KSysSupervisor"
     elif [ -e "$CONFIG_HOME/KSysSupervisor" ] || [ -e "$CONFIG_HOME/KSysSupervisor.conf" ]; then
         info "Settings kept at $CONFIG_HOME/KSysSupervisor (use --purge to delete)."
+    fi
+
+    # What a search for lost files found may be the only record of them.
+    if [ -d "$DATA_HOME/KSysSupervisor/Searches" ]; then
+        info "Saved file searches kept in $DATA_HOME/KSysSupervisor/Searches."
     fi
 
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -366,6 +379,7 @@ if [ "$MODE" = "auto" ]; then
             # Done by the root copy; what is left to do here is to check -
             # this user's files as much as the system's - before saying so.
             HAVE_SYSTEM=0
+            DELEGATED=1
         else
             error "Cannot remove the system-wide installation: no sudo available."
             echo "    Run this as root:  ./uninstall.sh --system"
@@ -414,7 +428,9 @@ if [ ${#FAILURES[@]} -gt 0 ] || [ ${#LEFTOVER[@]} -gt 0 ]; then
     exit 1
 fi
 
-if [ "$REMOVED" -eq 0 ]; then
+if [ "$REMOVED" -eq 0 ] && [ "$DELEGATED" -eq 1 ]; then
+    success "KSysSupervisor removed."
+elif [ "$REMOVED" -eq 0 ]; then
     info "Nothing was installed. Nothing to do."
 else
     success "KSysSupervisor removed ($REMOVED item(s))."

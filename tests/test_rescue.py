@@ -302,6 +302,7 @@ class ToolsTest(unittest.TestCase):
         "mkfs.ext2", "mkfs.ext3",  # mke2fs and mkfs.ext4 do the work
         "grub2-mkimage", "grub-mkimage",  # only making a stick needs them
         "mkfs.ntfs",       # a link to mkntfs, taken along when present
+        "setpriv",         # there is no user but root to run anything as
     }
 
     def test_the_helpers_tools_are_all_on_the_stick(self):

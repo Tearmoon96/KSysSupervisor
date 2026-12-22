@@ -271,8 +271,9 @@ class Disk:
         """
         if self.name.startswith("loop"):
             return IMAGE
-        if self.name.startswith("md") or self.name.startswith("dm-") \
-                and self.model.startswith("RAID "):
+        if self.name.startswith("md") or (
+                self.name.startswith("dm-")
+                and self.model.startswith("RAID ")):
             return RAID
         if self.transport == "nvme" or self.name.startswith("nvme"):
             return NVME

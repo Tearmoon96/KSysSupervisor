@@ -365,6 +365,17 @@ class ResizeTest(PartCase):
         self.assertEqual(calls[0][1], [self.path("sdx1"), "4096K"])
         self.assertEqual(self.entry("sdx1")["size"], 4 * 2048)
 
+    def test_a_swap_area_is_written_for_the_size_it_will_have(self):
+        """Made for the partition's old size, it would not be accepted as
+        swap once the partition is smaller."""
+        self.tools.contents["sdx1"] = {"TYPE": "swap", "UUID": "u-swap"}
+        self.do("part_resize", "sdx1", size=4 * MIB)
+        self.assertEqual(self.tools.of("mkswap"),
+                         [["-U", "u-swap", self.path("sdx1"), "4096"]])
+        self.do("part_resize", "sdx1", size=16 * MIB)
+        self.assertEqual(self.tools.of("mkswap")[-1],
+                         ["-U", "u-swap", self.path("sdx1")])
+
     def test_nothing_is_shrunk_below_what_its_tool_says_it_needs(self):
         # 512 blocks of 4096 bytes is 2 MiB, plus the margin of one.
         text = self.no("part_resize", "sdx1", size=2 * MIB)
@@ -556,6 +567,42 @@ class MbrLimitTest(PartCase):
         self.assertIn("only room to grow", text)
 
 
+class RestoreWithoutTableTest(PartCase):
+    """A lost partition put back on a drive that has no table: a first
+    table is only written onto a drive that is not used whole."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree.add_disk("sdz", 64 * MIB, diskseq=60)
+        self.helper.probe_at = lambda *args: {"TYPE": "ext4"}
+
+    def refusal(self):
+        text = self.no("partition_restore", "sdz", start=8 * MIB,
+                       size=8 * MIB)
+        self.assertEqual(self.tools.of("sfdisk"), [])
+        return text
+
+    def test_a_filesystem_over_the_whole_drive_is_not_written_over(self):
+        for kind in ("ext4", "crypto_LUKS", "LVM2_member"):
+            self.tools.contents["sdz"] = {"TYPE": kind}
+            text = self.refusal()
+            self.assertIn("one volume (%s)" % kind, text)
+
+    def test_nor_a_drive_that_is_mounted_or_built_on(self):
+        self.tree.mount("sdz", "/mnt/whole")
+        self.assertIn("mounted as a whole", self.refusal())
+        self.tree.unmount("/mnt/whole")
+        self.tree.add_holder("sdz", "dm-3")
+        self.assertIn("another storage layer", self.refusal())
+
+    def test_an_empty_one_is(self):
+        with self.assertRaises(self.module.Refusal):
+            # The fake sfdisk has no table to read back here; that it was
+            # asked to write one is what counts.
+            self.do("partition_restore", "sdz", start=8 * MIB, size=8 * MIB)
+        self.assertTrue(self.tools.of("sfdisk"))
+
+
 class MoveTest(PartCase):
     """The real copying, on a file."""
 
@@ -717,6 +764,54 @@ class MoveTest(PartCase):
         with self.assertRaises(self.module.Refusal) as caught:
             self.resume()
         self.assertIn("has changed", str(caught.exception))
+
+    def test_a_drive_with_another_table_id_is_not_the_one(self):
+        """Same size and same layout, as two drives set up alike have."""
+        self.tools.tables["sdx"]["id"] = "AAAA-1"
+        self.interrupted(21)
+        self.tools.tables["sdx"]["id"] = "BBBB-2"
+        with self.assertRaises(self.module.Refusal) as caught:
+            self.resume()
+        self.assertIn("not the drive", str(caught.exception))
+        self.tools.tables["sdx"]["id"] = "aaaa-1"
+        self.resume()
+        self.assertEqual(self.disk_bytes(21 * MIB, 8 * MIB), self.original)
+
+    def change_record(self, **fields):
+        with open(self.journal()) as handle:
+            record = json.loads(handle.read(4096))
+        for key, value in fields.items():
+            if value is None:
+                del record[key]
+            else:
+                record[key] = value
+        with open(self.journal(), "w") as handle:
+            handle.write(json.dumps(record))
+
+    def test_a_record_of_an_earlier_version_is_still_finished(self):
+        self.interrupted(21)
+        self.change_record(table_id=None, piece=None)
+        self.resume()
+        self.assertEqual(self.disk_bytes(21 * MIB, 8 * MIB), self.original)
+
+    def test_the_pieces_are_the_size_they_were_when_it_stopped(self):
+        self.interrupted(21)
+        self.module.CHUNK = 64 * KIB         # another version's
+        self.resume()
+        self.assertEqual(self.disk_bytes(21 * MIB, 8 * MIB), self.original)
+        self.again()
+        self.interrupted(21)
+        self.change_record(piece=2 * MIB)    # more than the distance moved
+        with self.assertRaises(self.module.Refusal) as caught:
+            self.resume()
+        self.assertIn("damaged", str(caught.exception))
+
+    def test_a_partition_in_use_is_not_taken_up_again(self):
+        self.interrupted(21)
+        self.tree.add_holder("sdx2", "dm-9")
+        with self.assertRaises(self.module.Refusal) as caught:
+            self.resume()
+        self.assertIn("another storage layer", str(caught.exception))
 
     def test_nothing_on_record_nothing_to_finish(self):
         with self.assertRaises(self.module.Refusal) as caught:

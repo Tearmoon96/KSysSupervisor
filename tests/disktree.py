@@ -162,6 +162,19 @@ class FakeBlockTree:
         # lists" becomes "is there a node of that name".
         module.Helper.is_block_device = staticmethod(
             lambda device: os.path.exists(device.path))
+        module.Helper.mount_id = staticmethod(
+            lambda fd: self.mount_id(module, fd))
+
+    @staticmethod
+    def mount_id(module, fd):
+        """The mount an open file is on by this tree's mountinfo: the last
+        one at the deepest mount point above it."""
+        path = os.readlink("/proc/self/fd/%d" % fd)
+        found = [(len(e["mountpoint"]), index, e["id"])
+                 for index, e in enumerate(module.mount_entries())
+                 if e["mountpoint"] == "/" or path == e["mountpoint"]
+                 or path.startswith(e["mountpoint"] + "/")]
+        return max(found)[2] if found else None
 
     def identity(self, name):
         """What disks.identity() would say of a device in this tree."""

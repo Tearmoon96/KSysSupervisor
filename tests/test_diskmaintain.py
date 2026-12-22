@@ -349,7 +349,7 @@ class WipeFreeSpaceTest(MaintainCase):
             with self.assertRaises(self.module.Cancelled):
                 self.do("wipe_free", "sdb1", pattern="zero")
         self.assertEqual(self.leftovers(), [])
-        self.assertEqual(self.helper.fill_dirs, [])
+        self.assertEqual(self.helper.fills, [])
 
     def test_a_write_error_removes_what_was_written_and_names_the_drive(self):
         def write(fd, data):
@@ -377,13 +377,62 @@ class WipeFreeSpaceTest(MaintainCase):
         self.assertEqual(self.do("wipe_cleanup", "sdb1")["removed"], 0)
 
     def test_the_helper_going_away_takes_its_files_with_it(self):
-        stale = os.path.join(self.point, self.module.WIPE_PREFIX + "1")
-        os.mkdir(stale)
-        with open(os.path.join(stale, "000001"), "wb") as handle:
-            handle.write(b"x")
-        self.helper.fill_dirs.append(stale)
+        before = set(os.listdir("/proc/self/fd"))
+        fill = self.module._Fill(os.open(self.point, os.O_RDONLY),
+                                 self.point, self.module.WIPE_PREFIX + "1")
+        fill.create()
+        os.close(fill.next_file())
+        self.assertTrue(os.path.exists(os.path.join(fill.path, "000001")))
+        self.helper.fills.append(fill)
         self.helper.cleanup()
-        self.assertFalse(os.path.exists(stale))
+        self.assertFalse(os.path.exists(fill.path))
+        # Nothing held open: that would keep the drive from unmounting.
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_the_folder_swapped_for_a_link_leads_nowhere(self):
+        """The top folder of a drive can be the user's: what is at the fill
+        folder's name when the files are removed is theirs to choose."""
+        other = os.path.join(self.root, "somebody-elses")
+        os.mkdir(other)
+        for name in ("000001", "notes"):
+            with open(os.path.join(other, name), "w") as handle:
+                handle.write("keep")
+        calls = []
+
+        def write(fd, data):
+            calls.append(1)
+            if len(calls) == 2:
+                folder, = self.leftovers()
+                folder = os.path.join(self.point, folder)
+                os.rename(folder, os.path.join(self.root, "aside"))
+                os.symlink(other, folder)
+                raise OSError(errno.EIO, "Input/output error")
+            return self.write(fd, data)
+
+        with mock.patch.object(self.module.os, "write", write):
+            self.no("wipe_free", "sdb1", pattern="zero")
+        self.assertEqual(sorted(os.listdir(other)), ["000001", "notes"])
+        # What was made here is still what gets removed.
+        self.assertEqual(os.listdir(os.path.join(self.root, "aside")), [])
+
+    def test_cleaning_up_removes_only_what_a_wipe_makes(self):
+        other = os.path.join(self.root, "somebody-elses")
+        os.mkdir(other)
+        open(os.path.join(other, "000001"), "w").close()
+        prefix = os.path.join(self.point, self.module.WIPE_PREFIX)
+        os.symlink(other, prefix + "7")
+        os.mkdir(prefix + "8")
+        for name in ("000001", "letter.odt"):
+            open(os.path.join(prefix + "8", name), "w").close()
+        self.assertEqual(self.do("wipe_cleanup", "sdb1")["removed"], 0)
+        self.assertEqual(os.listdir(other), ["000001"])
+        self.assertEqual(os.listdir(prefix + "8"), ["letter.odt"])
+
+    def test_another_filesystem_mounted_there_meanwhile_is_not_filled(self):
+        with mock.patch.object(self.helper, "mount_id", lambda fd: 999):
+            text = self.no("wipe_free", "sdb1", pattern="zero")
+        self.assertIn("Something else is mounted", text)
+        self.assertEqual(self.leftovers(), [])
 
     def test_an_unknown_pattern_or_an_unmounted_volume_is_refused(self):
         self.assertIn("Unknown pattern",

@@ -338,9 +338,9 @@ def resize_advice(disk, volume, grow):
             "Windows keeps a small recovery partition after its main "
             "volume. Shrinking frees room between the two, which is where "
             "a new partition can then go."))
-    if volume.mounted and volume.fstype in ("ext2", "ext3", "ext4") \
-            and not grow or volume.mounted and volume.fstype in (
-                "ntfs", "f2fs", "swap"):
+    if volume.mounted and (
+            volume.fstype in ("ntfs", "f2fs", "swap")
+            or (volume.fstype in ("ext2", "ext3", "ext4") and not grow)):
         found.append(Advice(
             INFO, "The volume is unmounted for this",
             "It is mounted again afterwards. Close anything that has "
@@ -397,8 +397,8 @@ def move_advice(disk, volume):
         "have a copy of what matters first."
         % disks.format_size(volume.size))]
     parttype = (volume.parttype or "").lower()
-    if parttype == disks.GPT_EFI or volume.fstype == "ntfs" \
-            and disk.holds_other_system:
+    if parttype == disks.GPT_EFI or (volume.fstype == "ntfs"
+                                     and disk.holds_other_system):
         found.append(Advice(
             WARNING, "A system may not start after its partition has moved",
             "A system installed on this drive finds some of its parts by "

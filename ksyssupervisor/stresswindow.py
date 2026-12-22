@@ -11,8 +11,7 @@ the safety choice the user has to make before anything starts.
 
 from PyQt6.QtCore import QSettings, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QFont
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFrame,
-                             QGridLayout, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel,
                              QMessageBox, QPushButton, QRadioButton,
                              QSizePolicy, QSlider, QSpacerItem, QSpinBox,
                              QVBoxLayout, QWidget)

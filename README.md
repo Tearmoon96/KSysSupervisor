@@ -64,7 +64,7 @@ the install directory):
 
 ```sh
 ./uninstall.sh                      # removes it, asks for sudo if it needs to
-./uninstall.sh --purge              # same, plus your settings
+./uninstall.sh --purge              # same, plus settings, log and health history
 sudo ./uninstall.sh --fan-control   # only the root helpers
 ```
 

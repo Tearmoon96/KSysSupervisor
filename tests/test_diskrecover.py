@@ -6,6 +6,7 @@ That the files come back byte for byte from real devices is pinned down by
 tests/verify-disk-tools.py.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -748,8 +749,7 @@ class AdviceTest(unittest.TestCase):
     def test_the_names_used_in_the_folder_are_the_helpers(self):
         from disktree import load_helper
         helper = load_helper()
-        for name in ("SESSION_MARK", "FOUND_DIR", "RECOVERED_DIR",
-                     "SELECTION_NAME"):
+        for name in ("SESSION_MARK", "FOUND_DIR", "SELECTION_NAME"):
             self.assertEqual(getattr(helper, name),
                              getattr(diskrecover, name))
 
@@ -832,7 +832,7 @@ class HelperRecoveryTest(HelperCase):
         args = self.tools.of("photorec")[0]
         self.assertEqual(args[:3], ["/log", "/d", os.path.join(found,
                                                                "part")])
-        self.assertEqual(args[-1], self.module.PHOTOREC_COMMAND)
+        self.assertEqual(args[-1], self.module.photorec_command())
         self.assertEqual(self.tools.options["cwd"], found)
         self.assertEqual(self.tools.options["env"]["TERM"], "xterm")
         events = self.events()
@@ -841,6 +841,50 @@ class HelperRecoveryTest(HelperCase):
                        if e.get("event") == "progress"])
         self.assertIn("2 files found so far",
                       [e["text"] for e in events if e.get("event") == "note"])
+
+    def test_photorec_runs_as_the_user_able_to_read_the_drive(self):
+        """It makes files in a folder of the user's, under names it
+        chooses: as root it would write wherever a link there led."""
+        self.tools.makes["setpriv"] = lambda args: os.makedirs(
+            os.path.join(self.session, "found", "part.1"))
+        with mock.patch.object(self.module, "invoking_user",
+                               lambda: (os.getuid(), os.getgid())), \
+                mock.patch.object(self.module, "user_groups",
+                                  lambda owner: [owner[1], 10]):
+            self.scan(content=True)
+        self.assertEqual(self.tools.of("photorec"), [])
+        args, = self.tools.of("setpriv")
+        self.assertEqual(args[:6], [
+            "--reuid", str(os.getuid()), "--regid", str(os.getgid()),
+            "--groups", "%d,10" % os.getgid()])
+        at = args.index("--")
+        for option in ("--inh-caps", "--ambient-caps", "--bounding-set"):
+            self.assertEqual(args[args.index(option) + 1],
+                             "-all,+dac_read_search")
+        self.assertIn("--no-new-privs", args[:at])
+        self.assertTrue(args[at + 1].endswith("/photorec"))
+
+    def test_a_link_at_the_found_folder_is_refused(self):
+        other = os.path.join(self.root, "somebody-elses")
+        os.mkdir(other)
+        os.symlink(other, os.path.join(self.session, "found"))
+        self.assertIn("is a link", self.refused(self.ask(
+            "recover_scan", content=True)))
+        self.assertEqual(self.tools.of("photorec"), [])
+
+    def test_a_log_that_cannot_be_written_is_found_out_before(self):
+        """PhotoRec itself would wait for a key nobody can press."""
+        other = os.path.join(self.root, "somebody-elses.log")
+        with open(other, "w") as handle:
+            handle.write("keep")
+        os.mkdir(os.path.join(self.session, "found"))
+        os.symlink(other, os.path.join(self.session, "found",
+                                       "photorec.log"))
+        self.assertIn("Cannot write to", self.refused(self.ask(
+            "recover_scan", content=True)))
+        self.assertEqual(self.tools.of("photorec"), [])
+        with open(other) as handle:
+            self.assertEqual(handle.read(), "keep")
 
     def test_a_deep_scan_can_be_limited_and_told_what_to_keep(self):
         self.tools.makes["photorec"] = lambda args: os.makedirs(
@@ -911,6 +955,21 @@ class HelperRecoveryTest(HelperCase):
                           "67-128-2"])
         with open(result["report"]) as handle:
             self.assertEqual(len(json.load(handle)["recovered"]), 2)
+
+    def test_a_file_that_does_not_reach_the_drive_is_one_failure(self):
+        self.tools.writes["icat"] = b"hello"
+        self.choose(self.entry("a.txt", "5"), self.entry("b.txt", "6"))
+        real, calls = os.fsync, []
+
+        def fsync(fd):
+            calls.append(fd)
+            if len(calls) == 1:
+                raise OSError(errno.EDQUOT, "Disk quota exceeded")
+            return real(fd)
+        with mock.patch.object(self.module.os, "fsync", fsync):
+            result = self.recover()
+        self.assertEqual((result["recovered"], result["failed"]), (1, 1))
+        self.assertEqual(os.listdir(self.into), ["b.txt"])
 
     def test_two_files_of_one_name_do_not_overwrite_each_other(self):
         self.tools.writes["icat"] = b"x"

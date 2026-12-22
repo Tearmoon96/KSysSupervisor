@@ -1018,6 +1018,24 @@ def check_maintain(loops, client, caller):
               repr(result))
     except diskctl.HelperError as exc:
         failed("files left by an interrupted run are removed", str(exc))
+
+    # The top folder of a drive can be the user's: a link there, named like
+    # such a leftover, must not have root delete what it points at.
+    victim = os.path.join(loops.directory, "a-folder-of-roots")
+    os.mkdir(victim)
+    with open(os.path.join(victim, "000001"), "w") as handle:
+        handle.write("root's own")
+    os.symlink(victim, stale)
+    if caller is not None:
+        os.lchown(stale, caller, -1)
+    try:
+        result = do(ask("wipe_cleanup", device))
+        check("a link named like a leftover leads nowhere",
+              result.get("removed") == 0
+              and os.listdir(victim) == ["000001"], repr(result))
+    except diskctl.HelperError as exc:
+        failed("a link named like a leftover leads nowhere", str(exc))
+    shutil.rmtree(victim)
     loops.unmount(point)
     loops.detach(device)
 
@@ -2005,6 +2023,15 @@ def check_partitions(loops, client, caller):
               probe(disk + "p1").get("UUID") == identity
               and probe(disk + "p1").get("TYPE") == "swap"
               and sysfs_bytes(disk + "p1", "size") == 180 * MIB)
+        resized(disk, 60)
+        with open(disk + "p1", "rb") as handle:
+            handle.seek(1024 + 4)        # the header's "last page"
+            last = int.from_bytes(handle.read(4), "little")
+        check("swap made smaller is written for its new size",
+              probe(disk + "p1").get("UUID") == identity
+              and sysfs_bytes(disk + "p1", "size") == 60 * MIB
+              and (last + 1) * os.sysconf("SC_PAGE_SIZE") == 60 * MIB,
+              "last page %d" % last)
     except diskctl.HelperError as exc:
         failed("swap is resized", str(exc))
     loops.detach(disk)
@@ -2279,8 +2306,11 @@ def check_recover(loops, client, caller):
         if device is None:
             return None
         point = loops.mount(device, kind=kind)
+        # In a fixed order, folders first: the first thing written to an NTFS
+        # volume gets the one record a new format goes over, and a file
+        # there is gone while a folder's files are still found.
         sh("cp", "-r", *[os.path.join(source, n)
-                         for n in os.listdir(source)], point)
+                         for n in sorted(os.listdir(source))], point)
         sh("sync")
         loops.unmount(point)
         return device
@@ -2498,6 +2528,49 @@ def check_recover(loops, client, caller):
               "; ".join(problems))
     except diskctl.HelperError as exc:
         failed("files found by content", str(exc))
+
+    # PhotoRec makes files in the user's folder under names it chooses: a
+    # link at one of them must not lead it to a file of root's.
+    victim = os.path.join(loops.directory, "a-folder-of-roots")
+    os.mkdir(victim, 0o755)
+    kept_log = os.path.join(victim, "photorec.log")
+    with open(kept_log, "w") as handle:
+        handle.write("root's own")
+    session = session_for(device)
+    inner = os.path.join(session, "found")
+    os.mkdir(inner)
+    os.symlink(kept_log, os.path.join(inner, "photorec.log"))
+    if caller is not None:
+        os.chown(inner, caller, -1)
+        os.lchown(os.path.join(inner, "photorec.log"), caller, -1)
+        said = "nothing"
+        try:
+            do(dict(ask("recover_scan", device), session=session,
+                    content=True))
+        except diskctl.HelperError as exc:
+            said = str(exc)
+        with open(kept_log) as handle:
+            intact = handle.read() == "root's own"
+        check("a link among a search's files leads nowhere",
+              intact and "Cannot write to" in said
+              and os.stat(kept_log).st_uid == 0
+              and os.listdir(victim) == ["photorec.log"],
+              "it said %r; content %s, owner %d, folder %r" % (
+                  said, "intact" if intact else "CHANGED",
+                  os.stat(kept_log).st_uid, os.listdir(victim)))
+    session = session_for(device)
+    os.symlink(victim, os.path.join(session, "found"))
+    if caller is not None:
+        os.lchown(os.path.join(session, "found"), caller, -1)
+    try:
+        do(dict(ask("recover_scan", device), session=session, content=True))
+        failed("a link in place of the folder for found files is refused",
+               "the search ran")
+    except diskctl.HelperError as exc:
+        check("a link in place of the folder for found files is refused",
+              "is a link" in str(exc) and os.stat(victim).st_uid == 0
+              and os.listdir(victim) == ["photorec.log"], str(exc))
+    shutil.rmtree(victim)
     loops.detach(device)
 
     # A Deep Scan limited to some kinds: PhotoRec is told so, and what its
@@ -2618,7 +2691,7 @@ def check_recover(loops, client, caller):
         sh(*first, loops.own(device))
         point = loops.mount(device)
         sh("cp", "-r", *[os.path.join(source, n)
-                         for n in os.listdir(source)], point)
+                         for n in sorted(os.listdir(source))], point)
         sh("sync")
         loops.unmount(point)
         sh(*argv, loops.own(device))
@@ -2843,6 +2916,18 @@ def check_rescue(loops, client, caller):
         loops.devices.pop(device, None)
     except diskctl.HelperError as exc:
         failed("an image opened as a drive", str(exc))
+    if caller is not None:
+        # What the user cannot read is not shown to them as a drive.
+        private = os.path.join(work, "private.img")
+        shutil.copyfile(image, private)
+        os.chmod(private, 0o600)
+        try:
+            result = client.run({"op": "image_attach", "path": private})
+            loops.devices[result["device"]] = private
+            failed("an image only root may read is not opened", repr(result))
+        except diskctl.HelperError as exc:
+            check("an image only root may read is not opened",
+                  "Permission denied" in str(exc), str(exc))
     loops.detach(source)
     shutil.rmtree(work, ignore_errors=True)
 
@@ -2941,6 +3026,27 @@ def check_lost(loops, client, caller):
                   "No filesystem begins there" in str(exc), str(exc))
     except diskctl.HelperError as exc:
         failed("restoring one lost partition", str(exc))
+    loops.detach(disk)
+
+    # A drive used whole, with something in it that looks like a partition
+    # (an image file's contents, say): no table is written over it.
+    disk = loops.create(400 * MIB)
+    sh("mkfs.ext4", "-q", "-F", loops.own(disk))
+    inner = made(loops, 40 * MIB, "ext4")
+    with open(inner, "rb") as source, open(loops.own(disk), "r+b") as target:
+        target.seek(200 * MIB)
+        shutil.copyfileobj(source, target, MIB)
+    sh("sync")
+    before = sha(disk)
+    try:
+        do(ask("partition_restore", disk, start=200 * MIB, size=40 * MIB))
+        failed("a drive that is one whole volume gets no partition table",
+               "it was written")
+    except diskctl.HelperError as exc:
+        check("a drive that is one whole volume gets no partition table",
+              "all of it is one volume" in str(exc) and sha(disk) == before,
+              str(exc))
+    loops.detach(inner)
     loops.detach(disk)
 
 
