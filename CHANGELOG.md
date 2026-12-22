@@ -5,7 +5,7 @@ All notable changes to KSysSupervisor. Versions follow
 on GitHub and ships as an AppImage and as a Python archive with
 `install.sh` / `uninstall.sh` - since the Markdown viewer, in three editions.
 
-## Unreleased
+## 1.1.1
 
 Security, in the disk utility's root helper (updating the app offers to
 update the helper; please do):

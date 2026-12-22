@@ -19,7 +19,7 @@ APP_NAME = "KSysSupervisor"
 #: The one place the version lives. The release script, the AppImage build,
 #: --version, Diagnostics and the update check all read it from here; a release
 #: is tagged "v" + this.
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 #: The GitHub repository releases are published to, as "owner/name". The update
 #: check asks this repository for its latest release.
